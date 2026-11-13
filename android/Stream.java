@@ -18,14 +18,9 @@ public class Stream extends Service {
     static volatile int volumePercent = 100;
     static volatile String status = "Поиск ПК…";
     private volatile boolean closed;
-    private volatile InetAddress peer;
-    private volatile DatagramSocket searchSocket;
+    private volatile SecureLink session;
     private MediaProjection projection;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private static final int PORT = 43781;
-    private final byte[] hello = ("AD1?"+Pair.KEY).getBytes(StandardCharsets.US_ASCII);
-    private final byte[] reply = ("AD1!"+Pair.KEY).getBytes(StandardCharsets.US_ASCII);
-
     public IBinder onBind(Intent i) { return null; }
     public int onStartCommand(Intent intent, int flags, int id) {
         if (active) return START_NOT_STICKY;
@@ -42,60 +37,35 @@ public class Stream extends Service {
             }, main);
             status = "Поиск ПК…";
             active = true;
-            new Thread(this::discover,"PC discovery").start();
+            Devices devices = new Devices(this);
+            org.json.JSONObject pc = devices.info(devices.selected());
+            new Thread(() -> discover(pc),"PC discovery").start();
             new Thread(this::capture,"Audio sender").start();
         } catch (Exception e) { fail(e); }
         return START_NOT_STICKY;
     }
 
-    private void discover() {
-        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+    private void discover(org.json.JSONObject pc) {
+        String hints=pc.optString("hosts");
         while (!closed) {
-            try (DatagramSocket socket = new DatagramSocket()) {
-                searchSocket = socket;
-                socket.setBroadcast(true);
-                socket.setSoTimeout(850);
-                Network wifi = null;
-                for (Network n : cm.getAllNetworks()) {
-                    NetworkCapabilities caps = cm.getNetworkCapabilities(n);
-                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) { wifi = n; break; }
-                }
-                if (wifi == null) throw new IOException("Wi-Fi");
-                wifi.bindSocket(socket);
-                LinkProperties link = cm.getLinkProperties(wifi);
-                Set<InetAddress> targets = new LinkedHashSet<>();
-                for (LinkAddress addr : link.getLinkAddresses()) {
-                    if (!(addr.getAddress() instanceof Inet4Address)) continue;
-                    int ip = ByteBuffer.wrap(addr.getAddress().getAddress()).getInt();
-                    int prefix = addr.getPrefixLength();
-                    int mask = prefix == 0 ? 0 : -1 << (32-prefix);
-                    for (String hint : Pair.HOSTS) {
-                        InetAddress host = InetAddress.getByName(hint);
-                        int candidate = ByteBuffer.wrap(host.getAddress()).getInt();
-                        if ((candidate & mask) == (ip & mask)) targets.add(host);
-                    }
-                    if (prefix < 31) targets.add(InetAddress.getByAddress(
-                            ByteBuffer.allocate(4).putInt(ip | ~mask).array()));
-                }
-                for (InetAddress host : targets) {
-                    try { socket.send(new DatagramPacket(hello,hello.length,host,PORT)); }
-                    catch (IOException ignored) { /* Other addresses may still be reachable. */ }
-                }
-                DatagramPacket answer = new DatagramPacket(new byte[128],128);
-                socket.receive(answer);
-                if (answer.getPort() == PORT && Arrays.equals(reply, Arrays.copyOf(answer.getData(), answer.getLength()))) {
-                    audioNetwork = wifi;
-                    peer = answer.getAddress();
-                    if (!closed) status = "Звук на ПК";
+            try {
+                if (session==null) {
+                    String link=pc.getString("link");
+                    SecureLink next=SecureLink.connect(this,link,hints,new Devices(this).key(link),"play");
+                    if (closed) return;
+                    hints=next.peer.getHostAddress()+","+pc.optString("hosts");
+                    session=next;
+                    status="Звук на ПК";
+                } else if (SystemClock.elapsedRealtime()>session.expires) {
+                    session=null;
+                    status="ПК недоступен";
                 }
             } catch (Exception e) {
-                peer = null;
-                if (!closed) status = "Поиск ПК…";
+                if (!closed) status="ПК недоступен";
             }
-            SystemClock.sleep(750);
+            SystemClock.sleep(350);
         }
     }
-    private volatile Network audioNetwork;
     private void capture() {
         AudioRecord record = null;
         try (DatagramSocket socket = new DatagramSocket()) {
@@ -110,12 +80,10 @@ public class Stream extends Service {
                     .setBufferSizeInBytes(Math.max(min,3840)).build();
             record.startRecording();
             byte[] frame = new byte[976]; // 16-byte header and 5 ms of stereo PCM
-            ByteBuffer header = ByteBuffer.wrap(frame);
-            header.putInt(0x41443150).putLong(new Random().nextLong());
-            int seq = 0;
             int previousVolume = volumePercent;
             DatagramPacket packet = new DatagramPacket(frame,frame.length);
             Network bound = null;
+            DatagramPacket ack=new DatagramPacket(new byte[64],64);
             while (!closed) {
                 int pos = 16;
                 while (pos < frame.length && !closed) {
@@ -123,19 +91,31 @@ public class Stream extends Service {
                     if (n <= 0) throw new IOException("AudioRecord " + n);
                     pos += n;
                 }
-                InetAddress dest = peer;
-                Network network = audioNetwork;
-                if (closed || dest == null || network == null) continue;
+                SecureLink current=session;
+                if (closed || current==null) continue;
                 try {
-                    if (!network.equals(bound)) { network.bindSocket(socket); bound = network; }
-                    header.putInt(12,seq++);
+                    if (!current.wifi.equals(bound)) {
+                        current.wifi.bindSocket(socket); bound=current.wifi;
+                        socket.setSoTimeout(1);
+                    }
                     int level = volumePercent;
                     PcmGain.apply(frame, previousVolume, level);
                     previousVolume = level;
-                    packet.setAddress(dest);
-                    packet.setPort(PORT);
+                    current.seal(frame);
+                    packet.setData(current.packet);
+                    packet.setAddress(current.peer);
+                    packet.setPort(SecureLink.PORT);
                     socket.send(packet);
-                } catch (IOException e) { peer = null; }
+                    // The receiver acknowledges every 40 packets. Poll off the hot path.
+                    if ((current.packet[15] & 31)==1) {
+                        ack.setLength(64);
+                        try {
+                            socket.receive(ack);
+                            if (ack.getAddress().equals(current.peer) && ack.getPort()==SecureLink.PORT)
+                                current.acceptAck(ack.getData(),ack.getLength());
+                        } catch (SocketTimeoutException ignored) { }
+                    }
+                } catch (IOException e) { if(session==current) session=null; }
             }
         } catch (Exception e) { if (!closed) fail(e); }
         finally { if (record != null) record.release(); }
@@ -150,7 +130,7 @@ public class Stream extends Service {
     public void onDestroy() {
         closed = true;
         active = false;
-        if (searchSocket != null) searchSocket.close();
+        session=null;
         if (projection != null) projection.stop();
         super.onDestroy();
     }
