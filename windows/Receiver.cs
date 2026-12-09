@@ -40,6 +40,7 @@ sealed class Output : IDisposable
     readonly Dictionary<int,byte[]> pending = new Dictionary<int,byte[]>();
     int next, newest, target = 16;
     public int Missing, Restarts;
+    public int Volume=100;
     public int BufferMs { get { return target * 5; } }
     static readonly int size = Marshal.SizeOf(typeof(Header));
     static readonly int flagOffset = Marshal.OffsetOf(typeof(Header),"flags").ToInt32();
@@ -105,6 +106,11 @@ sealed class Output : IDisposable
                     Missing++;
                 }
                 next = unchecked(next+1);
+            }
+            for(int i=0;i<BlockBytes;i+=2) {
+                int sample=(short)(block[i] | block[i+1]<<8);
+                int scaled=sample*Volume/100;
+                block[i]=(byte)scaled;block[i+1]=(byte)(scaled>>8);
             }
             var slot = slots[cursor];
             Marshal.Copy(block,0,IntPtr.Add(slot,size),BlockBytes);

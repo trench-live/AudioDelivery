@@ -5,6 +5,8 @@ import secrets
 import shutil
 import subprocess
 import zipfile
+import hashlib
+import urllib.request
 from pathlib import Path
 
 root = Path(__file__).resolve().parent
@@ -13,8 +15,8 @@ parser.add_argument("--android-only", action="store_true")
 args = parser.parse_args()
 os.chdir(root)
 build = root / "build"
-dist = root / "dist" / "v2.2"
-classes = build / "v2.2-classes"
+dist = root / "dist" / "v2.4"
+classes = build / "v2.4-classes"
 for directory in (build, dist, classes):
     directory.mkdir(parents=True, exist_ok=True)
 
@@ -29,10 +31,20 @@ def run(*args):
     subprocess.run(list(map(str, args)), check=True)
 
 if not args.android_only:
+    package = build / "naudio.nupkg"
+    if not package.exists():
+        urllib.request.urlretrieve("https://api.nuget.org/v3-flatcontainer/naudio/1.10.0/naudio.1.10.0.nupkg", package)
+    if hashlib.sha256(package.read_bytes()).hexdigest() != "e4a80eed41dad794695f9c114432de4667d20bdfa80825aa94d159708cf29217":
+        raise ValueError("NAudio checksum mismatch")
+    with zipfile.ZipFile(package) as archive:
+        (dist / "NAudio.dll").write_bytes(archive.read("lib/net35/NAudio.dll"))
+    shutil.copyfile(root / "third_party" / "NAudio-LICENSE.txt", dist / "NAudio-LICENSE.txt")
     run(Path(os.environ["WINDIR"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe",
         "/nologo", "/optimize+", "/codepage:65001", "/target:winexe",
         "/r:System.Security.dll", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
-        "/out:"+str(dist/"AudioDelivery.exe"),
+        "/r:"+str(dist/"NAudio.dll"),
+        "/resource:"+str(dist/"NAudio.dll")+",NAudio.dll",
+        "/resource:"+str(dist/"NAudio-LICENSE.txt")+",NAudio-LICENSE.txt", "/out:"+str(dist/"AudioDelivery.exe"),
         *Path("windows").resolve().glob("*.cs"))
 run(jdk/"javac.exe", "-encoding","UTF-8","-source","8","-target","8","-bootclasspath",
     str(bt/"core-lambda-stubs.jar")+os.pathsep+str(platform),

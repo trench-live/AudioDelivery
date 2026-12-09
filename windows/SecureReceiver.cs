@@ -16,29 +16,26 @@ sealed class Device {
 sealed class Receiver : IDisposable {
     internal const int Port = 43781;
     readonly string file;
-    readonly UdpClient udp;
+    UdpClient udp;
+    readonly int port;
     readonly Dictionary<string,Device> devices = new Dictionary<string,Device>();
     readonly Stopwatch clock = Stopwatch.StartNew();
     internal readonly string PcId;
-    Device invite, active;
-    long expires, lastAudio;
+    Device invite;
+    readonly Dictionary<string,AudioSession> sessions=new Dictionary<string,AudioSession>();
+    readonly Dictionary<string,int> levels=new Dictionary<string,int>();
+    bool sending;
+    long expires;
     volatile bool closed;
-    Output output;
-    string transcript;
     readonly Dictionary<string, Challenge> challenges = new Dictionary<string, Challenge>();
     sealed class Challenge {
         public string Text;
         public long Until;
     }
-    Aes aes;
-    ICryptoTransform encrypt;
-    HMACSHA256 auth;
-    readonly byte[] counters = new byte[960], mask = new byte[960];
-    int highest = -1;
-    ulong seen;
     public volatile string Status = "Ожидание телефона";
     public Receiver(string path, int port) {
         file = path;
+        this.port = port;
         PcId = Guid.NewGuid().ToString("N");
         if (File.Exists(file)) {
             var bytes = ProtectedData.Unprotect(File.ReadAllBytes(file),null,DataProtectionScope.CurrentUser);
@@ -50,13 +47,33 @@ sealed class Receiver : IDisposable {
                 }
             }
         }
-        udp = new UdpClient(AddressFamily.InterNetwork);
+        udp = OpenSocket();
+    }
+    UdpClient OpenSocket() {
+        var socket = new UdpClient(AddressFamily.InterNetwork);
         try {
-            udp.ExclusiveAddressUse = true;
-            udp.Client.ReceiveBufferSize = 512*1024;
-            udp.Client.Bind(new IPEndPoint(IPAddress.Any,port));
-            udp.Client.ReceiveTimeout = 50;
-        } catch { udp.Close(); throw; }
+            socket.ExclusiveAddressUse = true;
+            socket.Client.ReceiveBufferSize = 512*1024;
+            socket.Client.Bind(new IPEndPoint(IPAddress.Any,port));
+            socket.Client.ReceiveTimeout = 50;
+            return socket;
+        } catch { socket.Close(); throw; }
+    }
+    internal static bool RetryOnSameSocket(SocketError error) {
+        return error==SocketError.TimedOut || error==SocketError.ConnectionReset ||
+            error==SocketError.NoBufferSpaceAvailable || error==SocketError.WouldBlock ||
+            error==SocketError.TryAgain || error==SocketError.MessageSize;
+    }
+    void WaitForNetwork() {
+        for(int i=0;i<10 && !closed;i++) System.Threading.Thread.Sleep(50);
+    }
+    void DropSocket() {
+        lock(this) {
+            if(udp!=null)udp.Close();
+            udp=null;
+            Reset();
+            Status="Восстанавливаем соединение…";
+        }
     }
     void Save() {
         Directory.CreateDirectory(Path.GetDirectoryName(file));
@@ -69,16 +86,16 @@ sealed class Receiver : IDisposable {
             else File.Move(file+".new",file);
         }
     }
-    static byte[] RandomBytes(int size) {
+    internal static byte[] RandomBytes(int size) {
         var data=new byte[size];
         using (var rng=RandomNumberGenerator.Create()) rng.GetBytes(data);
         return data;
     }
     internal static string B64(byte[] bytes) { return Convert.ToBase64String(bytes); }
-    static byte[] Mac(byte[] key,string text) {
+    internal static byte[] Mac(byte[] key,string text) {
         using (var h=new HMACSHA256(key)) return h.ComputeHash(Encoding.UTF8.GetBytes(text));
     }
-    static bool Matches(byte[] expected,byte[] data,int start,int count) {
+    internal static bool Matches(byte[] expected,byte[] data,int start,int count) {
         if(start<0 || data.Length-start!=count || expected.Length<count) return false;
         int diff=0;
         for(int i=0;i<count;i++) diff |= expected[i]^data[start+i];
@@ -149,16 +166,33 @@ sealed class Receiver : IDisposable {
             devices.Remove(id);
             try { Save(); } catch { devices[id]=old; throw; }
             challenges.Remove(id);
-            if(active==old) Reset();
+            RemoveSession(id);
         }
     }
+    void RemoveSession(string id) {
+        AudioSession session;
+        if(sessions.TryGetValue(id,out session)){sessions.Remove(id);session.Dispose();}
+    }
     void Reset() {
-        if(output!=null) output.Dispose();
-        if(encrypt!=null) encrypt.Dispose();
-        if(aes!=null) aes.Dispose();
-        if(auth!=null) auth.Dispose();
-        output=null; encrypt=null; aes=null; auth=null; active=null; transcript=null;
-        highest=-1; seen=0; Status="Ожидание телефона"; udp.Client.ReceiveTimeout=50;
+        foreach(var session in sessions.Values)session.Dispose();
+        sessions.Clear();
+    }
+    public void SetSending(bool value) {
+        lock(this) {
+            sending=value;
+            if(value) Reset();
+            Status=value?"Передача системного звука":"Ожидание телефона";
+        }
+    }
+    public bool IsActive(string id){lock(this)return sessions.ContainsKey(id);}
+    public int Volume(string id){lock(this){int value;return levels.TryGetValue(id,out value)?value:100;}}
+    public void SetVolume(string id,int value){
+        lock(this){
+            if(!devices.ContainsKey(id))return;
+            levels[id]=Math.Max(0,Math.Min(100,value));
+            AudioSession session;
+            if(sessions.TryGetValue(id,out session))session.Volume=levels[id];
+        }
     }
     void Reply(string text,IPEndPoint dest) {
         var bytes=Encoding.ASCII.GetBytes(text); udp.Send(bytes,bytes.Length,dest);
@@ -187,12 +221,13 @@ sealed class Receiver : IDisposable {
         if(!challenges.TryGetValue(d.Id,out pending) || pending.Until<clock.ElapsedMilliseconds) return;
         var parts=pending.Text.Split('|');
         if(f[2]!=parts[1] || f[3]!=parts[4] || f[4]!=parts[2]) return;
-        if(f[4]=="play" && transcript!=pending.Text) {
-            if(active!=null && active!=d && clock.ElapsedMilliseconds-lastAudio<2000) return;
-            Reset(); active=d; transcript=pending.Text; lastAudio=clock.ElapsedMilliseconds;
-            aes=Aes.Create(); aes.Mode=CipherMode.ECB; aes.Padding=PaddingMode.None;
-            aes.Key=Mac(d.Key,"enc|"+transcript); encrypt=aes.CreateEncryptor();
-            auth=new HMACSHA256(Mac(d.Key,"mac|"+transcript));
+        if(f[4]=="play") {
+            if(sending)return;
+            AudioSession existing;
+            if(!sessions.TryGetValue(d.Id,out existing) || existing.Transcript!=pending.Text) {
+                RemoveSession(d.Id);
+                sessions[d.Id]=new AudioSession(d,pending.Text,clock.ElapsedMilliseconds,Volume(d.Id));
+            }
             udp.Client.ReceiveTimeout=10;
         }
         // A finished challenge cannot reopen an expired audio session.
@@ -200,51 +235,62 @@ sealed class Receiver : IDisposable {
         Reply("OK|"+B64(Mac(d.Key,"OK|"+pending.Text)),src);
     }
     void Audio(byte[] data,IPEndPoint src) {
-        if(active==null || data.Length!=992 || data[0]!=65 || data[1]!=68 || data[2]!=50 || data[3]!=80) return;
-        int seq=IPAddress.NetworkToHostOrder(BitConverter.ToInt32(data,12));
-        if(seq<0 || (highest>=seq && (highest-seq>=64 || (seen & (1UL<<(highest-seq)))!=0))) return;
-        if(!Matches(auth.ComputeHash(data,0,976),data,976,16)) return;
-        if(seq>highest) { long gap=(long)seq-highest; seen=gap>=64?1:(seen<<(int)gap)|1; highest=seq; }
-        else seen |= 1UL<<(highest-seq);
-        for(int i=0;i<60;i++) {
-            Buffer.BlockCopy(data,12,counters,i*16,4);
-            counters[i*16+15]=(byte)i;
+        if(data.Length!=992 || data[0]!=65 || data[1]!=68 || data[2]!=50 || data[3]!=80)return;
+        foreach(var id in sessions.Keys.ToArray()) {
+            var session=sessions[id];
+            try {if(!session.Accept(data,clock.ElapsedMilliseconds))continue;}
+            catch(InvalidOperationException) {RemoveSession(id);return;}
+            int seq=IPAddress.NetworkToHostOrder(BitConverter.ToInt32(data,12));
+            if(seq%40==0) {
+                var ack=session.Acknowledge(data);
+                udp.Send(ack,ack.Length,src);
+            }
+            return;
         }
-        encrypt.TransformBlock(counters,0,960,mask,0);
-        for(int i=0;i<960;i++) data[16+i]^=mask[i];
-        if(seq%40==0) {
-            var ack=new byte[21]; ack[0]=75; Buffer.BlockCopy(data,12,ack,1,4);
-            Buffer.BlockCopy(auth.ComputeHash(ack,0,5),0,ack,5,16);
-            udp.Send(ack,ack.Length,src);
+    }
+    void PumpSessions() {
+        foreach(var id in sessions.Keys.ToArray()) {
+            var session=sessions[id];
+            if(clock.ElapsedMilliseconds-session.LastAudio>2200) {RemoveSession(id);continue;}
+            try {session.Pump();}
+            catch(InvalidOperationException) {RemoveSession(id);}
         }
-        if(output==null) {
-            output=new Output(seq);
-            Status="Трансляция · "+active.Name;
-        }
-        output.Add(seq,data); output.Pump();
-        lastAudio=clock.ElapsedMilliseconds;
-        if(seq%200==0) Status="Трансляция · "+active.Name+" · буфер "+output.BufferMs+" мс";
     }
     public void Run() {
-        try {
-            while(!closed) {
+        while(!closed) {
+            try {
+                lock(this) {
+                    if(closed)return;
+                    if(udp==null)udp=OpenSocket();
+                }
                 IPEndPoint src=new IPEndPoint(IPAddress.Any,0);
                 byte[] data=null;
-                try { data=udp.Receive(ref src); }
+                try {data=udp.Receive(ref src);}
                 catch(SocketException e) {
-                    if(e.SocketErrorCode!=SocketError.TimedOut && e.SocketErrorCode!=SocketError.ConnectionReset) throw;
+                    if(e.SocketErrorCode!=SocketError.TimedOut && e.SocketErrorCode!=SocketError.ConnectionReset)throw;
                 }
                 lock(this) {
-                    if(closed) return;
-                    if(active!=null && clock.ElapsedMilliseconds-lastAudio>2200) Reset();
-                    if(data==null) { if(output!=null) output.Pump(); continue; }
-                    if(data.Length==992) Audio(data,src);
+                    if(closed)return;
+                    PumpSessions();
+                    if(!sending)Status=sessions.Count==0?"Ожидание телефона":"Трансляция · источников: "+sessions.Count;
+                    if(data==null)continue;
+                    if(data.Length==992)Audio(data,src);
                     else if(data.Length<=768) {
-                        try { Control(data,src); } catch(FormatException) { }
+                        try {Control(data,src);}
+                        catch(FormatException) { }
+                        catch(CryptographicException) { }
                     }
                 }
+            } catch(SocketException e) {
+                if(closed)return;
+                if(!RetryOnSameSocket(e.SocketErrorCode))DropSocket();
+                else Status="Восстанавливаем соединение…";
+                WaitForNetwork();
+            } catch(ObjectDisposedException) {
+                if(closed)return;
+                DropSocket();WaitForNetwork();
             }
-        } catch(Exception e) { if(!closed) Status="Ошибка приёмника: "+e.Message; }
+        }
     }
-    public void Dispose() { lock(this) { closed=true; ClearRequest(); Reset(); udp.Close(); } }
+    public void Dispose() { lock(this) { closed=true; ClearRequest(); Reset(); if(udp!=null)udp.Close(); } }
 }
