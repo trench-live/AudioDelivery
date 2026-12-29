@@ -1,0 +1,116 @@
+import base64,hmac,os,socket,struct,subprocess,time,tempfile,pathlib
+from cryptography.hazmat.primitives.ciphers import Cipher,algorithms,modes
+dest=('127.0.0.1',43789)
+root=pathlib.Path(__file__).resolve().parents[1]
+work=root/'build'/'connection-tests';work.mkdir(parents=True,exist_ok=True)
+harness=work/'Harness.exe'
+source=(root/'windows'/'SecureReceiver.cs').read_text(encoding='utf-8').replace('const int Port = 43781','const int Port = 43789')
+(work/'SecureReceiver.cs').write_text(source,encoding='utf-8')
+subprocess.run([str(pathlib.Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),'/nologo','/codepage:65001','/r:System.Security.dll','/out:'+str(harness),str(root/'tests'/'ReceiverHarness.cs'),str(work/'SecureReceiver.cs'),str(root/'windows'/'AudioSession.cs'),str(root/'windows'/'Diagnostics.cs'),str(root/'windows'/'Receiver.cs')],check=True)
+temporary=tempfile.TemporaryDirectory();store=pathlib.Path(temporary.name)/'devices.dat'
+def start():
+ global p
+ p=subprocess.Popen([str(harness),str(store)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+ assert p.stdout.readline().strip()=='ready'
+ # The harness starts the receiver on a worker. Wait for its UDP bind, including
+ # after a restart, before sending a single-use pairing request.
+ with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
+  probe.settimeout(.15)
+  nonce=b(os.urandom(16))
+  until=time.monotonic()+4
+  while time.monotonic()<until:
+   try:
+    probe.sendto(('NEAR|'+nonce).encode(),dest)
+    if probe.recv(1024).startswith(('PC|'+nonce+'|').encode()):return
+   except (ConnectionResetError,TimeoutError):
+    time.sleep(.05)
+  end()
+  raise TimeoutError('receiver did not open its UDP port')
+def cmd(t):
+ p.stdin.write(t+'\n');p.stdin.flush();return p.stdout.readline().strip()
+def end(): p.stdin.write('exit\n');p.stdin.flush();assert p.wait(timeout=5)==0
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(.3)
+def b(x):return base64.b64encode(x).decode()
+def mac(k,m):return hmac.digest(k,m.encode() if isinstance(m,str) else m,'sha256')
+def signed(text):return (text+'|'+b(mac(key,text))).encode()
+def connect(mode):
+ pre='|'.join([link,b(os.urandom(16)),mode,b(b'Phone')]);s.sendto(signed('H|'+pre),dest)
+ reply=s.recv(512).decode();body,tag=reply.rsplit('|',1);assert b(mac(key,body))==tag and body.startswith('C|'+pre+'|')
+ proof=body[2:];fields=proof.split('|');s.sendto(signed('|'.join(['F',link,fields[1],fields[4],mode])),dest)
+ assert s.recv(512)==('OK|'+b(mac(key,'OK|'+proof))).encode();return proof
+def silent():
+ try:s.recv(512)
+ except TimeoutError:return
+ raise AssertionError('unexpected acceptance')
+
+from cryptography.hazmat.primitives.asymmetric import rsa,padding
+from cryptography.hazmat.primitives import hashes
+import hashlib
+def pair(name):
+ global key,link
+ s.settimeout(3)
+ nonce=b(os.urandom(16));s.sendto(('NEAR|'+nonce).encode(),dest)
+ typ,n,pc,_=s.recv(1024).decode().split('|')
+ key=os.urandom(32);commit=b(hashlib.sha256(key).digest())
+ s.sendto(('|'.join(['JOIN',pc,commit,b(name.encode())])).encode(),dest)
+ offer=s.recv(1024).decode();_,_,_,link,c,_,_,m,e=offer.split('|')
+ assert c==commit
+ pub=rsa.RSAPublicNumbers(int.from_bytes(base64.b64decode(e),'big'),int.from_bytes(base64.b64decode(m),'big')).public_key()
+ encrypted=pub.encrypt(key,padding.OAEP(padding.MGF1(hashes.SHA1()),hashes.SHA1(),None))
+ s.sendto(('OPEN|'+link+'|'+b(encrypted)).encode(),dest)
+ assert s.recv(512).decode()=='WAIT|'+b(mac(key,'wait|'+offer))
+ digits='%06d'%(int.from_bytes(mac(key,'compare|'+offer)[:4],'big')%1000000)
+ assert cmd('digits')==digits
+ cmd('allow '+digits);connect('pair')
+ return key,link
+def packet(i,enc,auth):
+ seq=struct.pack('>I',i);h=b'AD2P'+bytes(8)+seq
+ payload=Cipher(algorithms.AES(enc),modes.CTR(seq+bytes(12))).encryptor().update(bytes(960))
+ return h+payload+mac(auth,h+payload)[:16]
+
+start()
+try:
+ first=pair('Test A');second=pair('Test B')
+ end();start();assert cmd('count')=='2'
+ sessions=[]
+ for key,link in (first,second):
+  proof=connect('play');sessions.append((mac(key,'enc|'+proof),mac(key,'mac|'+proof)))
+  f=proof.split('|');finish=signed('|'.join(['F',link,f[1],f[4],'play']))
+  s.sendto(finish,dest);assert s.recv(512)==('OK|'+b(mac(key,'OK|'+proof))).encode()
+ cmd('volume 0 30');cmd('volume 1 80')
+ for i in range(80):
+  for enc,auth in sessions:
+   s.sendto(packet(i,enc,auth),dest)
+   if i%40==0:
+    ack=s.recv(32);assert ack[5:]==mac(auth,ack[:5])[:16]
+  time.sleep(.005)
+ assert cmd('active 0')=='True' and cmd('active 1')=='True'
+ print('PASS: two sources, persistence, repeated handshake finish')
+ # A brief complete network outage must preserve counters and session keys.
+ time.sleep(3)
+ s.sendto(packet(80,*sessions[0]),dest);assert s.recv(32)[0]==75
+ print('PASS: same session after three-second outage')
+ auth=sessions[0][1]
+ # Keep the connection alive without audio. Pongs authenticate a separate counter.
+ for i in range(12):
+  head=b'P'+struct.pack('>I',i);ping=head+mac(auth,head)[:16]
+  s.sendto(ping,dest);pong=s.recv(32)
+  assert pong[:5]==b'Q'+struct.pack('>I',i) and pong[5:]==mac(auth,pong[:5])[:16]
+  time.sleep(1)
+ s.sendto(ping,dest);s.settimeout(.2);silent()
+ forged=bytearray(ping);forged[4]+=1;s.sendto(forged,dest);silent()
+ s.settimeout(3);s.sendto(packet(120,*sessions[0]),dest);assert s.recv(32)[0]==75
+ print('PASS: independent heartbeat, replay and tamper rejection, audio resumes')
+ cmd('forget');s.settimeout(.2);s.sendto(packet(160,*sessions[0]),dest);silent()
+ print('PASS: revocation invalidates audio and heartbeat')
+ key,link=second;proof=connect('play');enc,auth=mac(key,'enc|'+proof),mac(key,'mac|'+proof)
+ cmd('resume');time.sleep(1)
+ s.settimeout(3);proof=connect('play');enc,auth=mac(key,'enc|'+proof),mac(key,'mac|'+proof)
+ s.sendto(packet(0,enc,auth),dest);assert s.recv(32)[0]==75
+ print('PASS: receiver socket rebuilt after resume')
+ time.sleep(11);s.settimeout(.2);s.sendto(packet(40,enc,auth),dest);silent()
+ s.settimeout(3);proof=connect('play');s.sendto(packet(0,mac(key,'enc|'+proof),mac(key,'mac|'+proof)),dest);assert s.recv(32)[0]==75
+ print('PASS: expired session reconnects with fresh keys')
+finally:
+ if p.poll() is None:end()
+ s.close();temporary.cleanup()

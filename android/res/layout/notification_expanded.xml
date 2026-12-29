@@ -1,0 +1,9 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:orientation="vertical">
+    <FrameLayout android:id="@+id/controls_slot"
+        android:layout_width="match_parent" android:layout_height="48dp" />
+    <Button android:id="@+id/open_app" style="@style/NotificationControl"
+        android:layout_width="match_parent" android:layout_height="48dp"
+        android:layout_marginTop="8dp" android:layout_weight="0" android:text="Открыть AudioDelivery" />
+</LinearLayout>

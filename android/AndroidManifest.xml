@@ -1,16 +1,29 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.audiodelivery" android:versionCode="6" android:versionName="2.2">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.audiodelivery" android:versionCode="28" android:versionName="2.9.3">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="33"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-    <application android:label="AudioDelivery" android:theme="@android:style/Theme.Material.NoActionBar" android:allowBackup="false">
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <application android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:label="AudioDelivery" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false">
         <activity android:name=".Main" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <activity android:name=".StartTransmission" android:exported="false"
+            android:taskAffinity="local.audiodelivery.quickstart" android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
         <service android:name=".Stream" android:exported="false" android:foregroundServiceType="mediaProjection"/>
+        <service android:name=".ReceiveService" android:exported="false" android:foregroundServiceType="mediaPlayback"/>
+        <receiver android:name=".QuickAccess" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

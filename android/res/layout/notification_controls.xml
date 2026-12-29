@@ -1,0 +1,15 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="48dp"
+    android:orientation="horizontal">
+    <Button android:id="@+id/quieter" style="@style/NotificationControl"
+        android:text="−5%" android:contentDescription="Убавить громкость потока на 5 процентов" />
+    <TextView android:id="@+id/stream_level"
+        android:layout_width="wrap_content" android:layout_height="match_parent"
+        android:minWidth="52dp" android:gravity="center" android:singleLine="true"
+        android:textAppearance="@android:style/TextAppearance.Material.Notification.Title"
+        android:textStyle="bold" android:textSize="16sp" />
+    <Button android:id="@+id/louder" style="@style/NotificationControl"
+        android:text="+5%" android:contentDescription="Прибавить громкость потока на 5 процентов" />
+    <Button android:id="@+id/stop_stream" style="@style/NotificationControl"
+        android:text="Стоп" android:contentDescription="Остановить передачу" />
+</LinearLayout>

@@ -18,12 +18,14 @@ import javax.crypto.spec.SecretKeySpec;
 final class Nearby implements AutoCloseable {
     final DatagramSocket socket;
     final Set<InetAddress> broadcasts;
+    final LanRoute route;
+    private final ConnectivityManager manager;
     Nearby(Context context) throws Exception {
-        ConnectivityManager cm=context.getSystemService(ConnectivityManager.class);
-        Network wifi=SecureLink.wifi(cm);
-        broadcasts=SecureLink.targets(cm.getLinkProperties(wifi),"");
-        socket=new DatagramSocket();
-        try {wifi.bindSocket(socket);socket.setBroadcast(true);} catch(Exception e){socket.close();throw e;}
+        manager=context.getSystemService(ConnectivityManager.class);
+        route=new LanRoute(manager);
+        broadcasts=route.targets("");
+        socket=route.open();
+        try {socket.setBroadcast(true);} catch(Exception e){socket.close();throw e;}
     }
     public void close(){socket.close();}
     static byte[] random(int n){byte[] b=new byte[n];new SecureRandom().nextBytes(b);return b;}
@@ -48,15 +50,18 @@ final class Nearby implements AutoCloseable {
             long until=SystemClock.elapsedRealtime()+700;
             while(SystemClock.elapsedRealtime()<until){
                 DatagramPacket p=receive(until);if(p==null)break;
+                if(p.getPort()!=SecureLink.PORT || !route.contains(p.getAddress()))continue;
                 String[] f=message(p).split("\\|",-1);
-                if(p.getPort()==SecureLink.PORT && f.length==4 && f[0].equals("PC") && f[1].equals(nonce) && f[2].matches("[a-f0-9]{32}"))
+                if(f.length==4 && f[0].equals("PC") && f[1].equals(nonce) && f[2].matches("[a-f0-9]{32}"))
                     try { pcs.put(f[2],new Pc(f,p.getAddress())); } catch(IllegalArgumentException ignored){}
             }
         }
-        if(pcs.isEmpty())throw new IOException("Откройте AudioDelivery на ПК и проверьте, что оба устройства в одной сети. VPN должен разрешать локальную сеть.");
+        if(pcs.isEmpty())throw new IOException("Включите приём звука и подключите оба устройства к одной сети."+
+            (LanRoute.vpnActive(manager)?" В настройках VPN проверьте доступ к локальной сети (Allow LAN).":""));
         return new ArrayList<>(pcs.values());
     }
     String exchange(Pc pc,String request,String prefix) throws IOException {
+        if(!route.contains(pc.ip))throw new IOException("Сеть Wi-Fi изменилась. Повторите поиск.");
         for(int i=0;i<4;i++){
             SecureLink.send(socket,request,pc.ip);
             long until=SystemClock.elapsedRealtime()+750;
@@ -65,7 +70,7 @@ final class Nearby implements AutoCloseable {
                 if(p.getAddress().equals(pc.ip)&&p.getPort()==SecureLink.PORT && message(p).startsWith(prefix))return message(p);
             }
         }
-        throw new IOException("ПК не ответил. Если на нём уже открыт запрос, закройте его и попробуйте снова.");
+        throw new IOException("Приёмник не ответил. Если на нём уже открыт запрос, закройте его и попробуйте снова.");
     }
     static class Request {
         String link,digits;
@@ -79,15 +84,15 @@ final class Nearby implements AutoCloseable {
         String offer=exchange(pc,"JOIN|"+pc.id+"|"+commitment+"|"+phone,"KEY|"+pc.id+"|");
         String[] f=offer.split("\\|",-1);
         if(f.length!=9 || !text(f[2]).equals(pc.name) || !f[3].matches("[a-f0-9]{32}") || !f[4].equals(commitment) ||
-            !f[5].equals(phone) || SecureLink.decode(f[6]).length!=16)throw new IOException("Ответ ПК изменился. Повторите подключение.");
+            !f[5].equals(phone) || SecureLink.decode(f[6]).length!=16)throw new IOException("Ответ приёмника изменился. Повторите подключение.");
         BigInteger modulus=new BigInteger(1,SecureLink.decode(f[7]));
         BigInteger exponent=new BigInteger(1,SecureLink.decode(f[8]));
-        if(modulus.bitLength()!=2048 || !exponent.equals(BigInteger.valueOf(65537)))throw new IOException("Некорректный ключ ПК");
+        if(modulus.bitLength()!=2048 || !exponent.equals(BigInteger.valueOf(65537)))throw new IOException("Некорректный ключ приёмника");
         Cipher cipher=Cipher.getInstance("RSA/ECB/OAEPWithSHA-1AndMGF1Padding");
         cipher.init(Cipher.ENCRYPT_MODE,KeyFactory.getInstance("RSA").generatePublic(new RSAPublicKeySpec(modulus,exponent)));
         r.link=f[3];
         String ack=exchange(pc,"OPEN|"+r.link+"|"+SecureLink.B64.encodeToString(cipher.doFinal(r.root)),"WAIT|");
-        if(!ack.equals("WAIT|"+SecureLink.B64.encodeToString(SecureLink.mac(r.key,"wait|"+offer))))throw new IOException("Проверка ПК не прошла");
+        if(!ack.equals("WAIT|"+SecureLink.B64.encodeToString(SecureLink.mac(r.key,"wait|"+offer))))throw new IOException("Проверка приёмника не прошла");
         long n=ByteBuffer.wrap(SecureLink.mac(r.key,"compare|"+offer)).getInt() & 0xffffffffL;
         r.digits=String.format(Locale.ROOT,"%06d",n%1000000);
         return r;

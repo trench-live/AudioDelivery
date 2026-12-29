@@ -12,6 +12,7 @@ using System.Diagnostics;
 sealed class Destination {
     public string Id,Name,Host,Link;
     public byte[] Key;
+    public volatile int GainDb;
     public override string ToString(){return Name;}
 }
 sealed class Destinations {
@@ -30,6 +31,24 @@ sealed class Destinations {
                 Items.Add(new Destination {Id=r.ReadString(),Name=r.ReadString(),Host=r.ReadString(),Link=r.ReadString(),Key=r.ReadBytes(32)});
     }
     public void Select(string id){Directory.CreateDirectory(Path.GetDirectoryName(selection));File.WriteAllText(selection,id);Selected=id;}
+    // Keep preferences separate so older versions can still read destinations.dat.
+    string GainFile(Destination d){
+        Guid id;
+        if(!Guid.TryParseExact(d.Id,"N",out id))return null;
+        return Path.Combine(Path.GetDirectoryName(path),"gain-"+id.ToString("N")+".txt");
+    }
+    public int ReadGain(Destination d){
+        string file=GainFile(d);
+        int value;
+        if(!File.Exists(file) || !int.TryParse(File.ReadAllText(file),out value))return 0;
+        return value>=0 && value<=OutputGain.MaximumDb?value:0;
+    }
+    public void SaveGain(Destination d){
+        string file=GainFile(d);
+        if(file==null)return;
+        if(d.GainDb==0)File.Delete(file);
+        else File.WriteAllText(file,d.GainDb.ToString());
+    }
     void Save() {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         using(var data=new MemoryStream())using(var w=new BinaryWriter(data)){
@@ -43,7 +62,12 @@ sealed class Destinations {
         Items.RemoveAll(x=>x.Id==d.Id);Items.Add(d);
         try{Save();}catch{Items.Clear();Items.AddRange(prior);throw;}
     }
-    public void Forget(Destination d){Items.Remove(d);try{Save();}catch{Items.Add(d);throw;}}
+    public void Forget(Destination d){
+        Items.Remove(d);
+        try{Save();}catch{Items.Add(d);throw;}
+        d.GainDb=0;
+        try{SaveGain(d);}catch(IOException){}catch(UnauthorizedAccessException){}
+    }
 }
 sealed class PcLink : IDisposable {
     readonly UdpClient udp;
@@ -93,7 +117,7 @@ sealed class PcLink : IDisposable {
                 catch(SocketException e){if(e.SocketErrorCode!=SocketError.TimedOut)throw;break;}
             }
         }
-        throw new IOException("Компьютер не ответил.");
+        throw new IOException("Приёмник не ответил.");
     }
     public string BeginPair(Destination d){
         d.Key=Receiver.RandomBytes(32);
@@ -103,7 +127,7 @@ sealed class PcLink : IDisposable {
         string offer=Exchange(d,"JOIN|"+d.Id+"|"+commitment+"|"+name,"KEY|"+d.Id+"|");
         var f=offer.Split('|');
         if(f.Length!=9||Decode(f[2])!=d.Name||f[4]!=commitment||f[5]!=name||Convert.FromBase64String(f[6]).Length!=16)
-            throw new IOException("Ответ компьютера изменился.");
+            throw new IOException("Ответ приёмника изменился.");
         d.Link=f[3];
         byte[] encrypted;
         using(var rsa=new RSACryptoServiceProvider()){
@@ -114,7 +138,7 @@ sealed class PcLink : IDisposable {
             encrypted=rsa.Encrypt(d.Key,true);
         }
         string ack=Exchange(d,"OPEN|"+d.Link+"|"+B(encrypted),"WAIT|");
-        if(ack!="WAIT|"+B(Receiver.Mac(d.Key,"wait|"+offer)))throw new IOException("Проверка компьютера не прошла.");
+        if(ack!="WAIT|"+B(Receiver.Mac(d.Key,"wait|"+offer)))throw new IOException("Проверка приёмника не прошла.");
         var mac=Receiver.Mac(d.Key,"compare|"+offer);
         uint number=(uint)(mac[0]<<24|mac[1]<<16|mac[2]<<8|mac[3]);
         return (number%1000000).ToString("D6");

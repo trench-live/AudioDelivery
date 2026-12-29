@@ -12,7 +12,8 @@ import javax.crypto.spec.SecretKeySpec;
 
 final class Devices {
     final SharedPreferences prefs;
-    Devices(Context c) { prefs=c.getSharedPreferences("devices-v2",Context.MODE_PRIVATE); }
+    Devices(Context c) { this(c,"devices-v2"); }
+    Devices(Context c,String group) { prefs=c.getSharedPreferences(group,Context.MODE_PRIVATE); }
     String selected() { return prefs.getString("selected",""); }
     List<String> ids() {
         List<String> list=new ArrayList<>();
@@ -22,6 +23,12 @@ final class Devices {
     JSONObject info(String id) {
         try { return new JSONObject(prefs.getString("pc."+id,"{}")); }
         catch(JSONException e) { throw new IllegalStateException(e); }
+    }
+    String label(String id,List<String> ids){
+        String name=info(id).optString("name");
+        for(String other:ids)if(!other.equals(id) && name.equals(info(other).optString("name")))
+            return name+" · "+id.substring(0,Math.min(6,id.length()));
+        return name;
     }
     void select(String id) { prefs.edit().putString("selected",id).apply(); }
     static KeyStore store() throws Exception {
@@ -36,12 +43,12 @@ final class Devices {
             new KeyProtection.Builder(KeyProperties.PURPOSE_SIGN).setDigests(KeyProperties.DIGEST_SHA256).build());
         JSONObject obj=new JSONObject().put("link",link).put("name",name).put("hosts",hosts);
         if(!prefs.edit().putString("pc."+pc,obj.toString()).putString("selected",pc).commit())
-            throw new java.io.IOException("Не удалось сохранить ПК");
+            throw new java.io.IOException("Не удалось сохранить устройство");
         if(!old.isEmpty() && !old.equals(link)) ks.deleteEntry("AudioDelivery."+old);
     }
     void forget(String pc) throws Exception {
         store().deleteEntry("AudioDelivery."+info(pc).getString("link"));
-        SharedPreferences.Editor edit=prefs.edit().remove("pc."+pc);
+        SharedPreferences.Editor edit=prefs.edit().remove("pc."+pc).remove("volume."+pc);
         if(pc.equals(selected())) edit.remove("selected");
         edit.apply();
     }

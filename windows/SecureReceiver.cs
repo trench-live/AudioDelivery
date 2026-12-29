@@ -25,12 +25,17 @@ sealed class Receiver : IDisposable {
     readonly Dictionary<string,AudioSession> sessions=new Dictionary<string,AudioSession>();
     readonly Dictionary<string,int> levels=new Dictionary<string,int>();
     bool sending;
+    readonly string disabledFile;
+    bool receiving;
+    public bool Receiving {get {lock(this)return receiving;}}
+    string IdleStatus {get {return sending?"Передача системного звука":receiving?"Ожидание телефона":"Приём выключен";}}
     long expires;
     volatile bool closed;
     readonly Dictionary<string, Challenge> challenges = new Dictionary<string, Challenge>();
     sealed class Challenge {
         public string Text;
         public long Until;
+        public bool Finished;
     }
     public volatile string Status = "Ожидание телефона";
     public Receiver(string path, int port) {
@@ -47,7 +52,9 @@ sealed class Receiver : IDisposable {
                 }
             }
         }
-        udp = OpenSocket();
+        disabledFile=Path.Combine(Path.GetDirectoryName(file),"receive.disabled");
+        receiving=!File.Exists(disabledFile);
+        Status=IdleStatus;
     }
     UdpClient OpenSocket() {
         var socket = new UdpClient(AddressFamily.InterNetwork);
@@ -67,12 +74,24 @@ sealed class Receiver : IDisposable {
     void WaitForNetwork() {
         for(int i=0;i<10 && !closed;i++) System.Threading.Thread.Sleep(50);
     }
+    // Called with the receiver lock held.
     void DropSocket() {
+        if(udp!=null)udp.Close();
+        udp=null;
+        ClearRequest();challenges.Clear();Reset();
+    }
+    public void SetReceiving(bool enabled) {
         lock(this) {
-            if(udp!=null)udp.Close();
-            udp=null;
-            Reset();
-            Status="Восстанавливаем соединение…";
+            if(receiving==enabled)return;
+            if(enabled)File.Delete(disabledFile);
+            else {
+                Directory.CreateDirectory(Path.GetDirectoryName(disabledFile));
+                File.WriteAllBytes(disabledFile,new byte[0]);
+            }
+            receiving=enabled;
+            if(!enabled)DropSocket();
+            Status=IdleStatus;
+            System.Threading.Monitor.PulseAll(this);
         }
     }
     void Save() {
@@ -181,10 +200,10 @@ sealed class Receiver : IDisposable {
         lock(this) {
             sending=value;
             if(value) Reset();
-            Status=value?"Передача системного звука":"Ожидание телефона";
+            Status=IdleStatus;
         }
     }
-    public bool IsActive(string id){lock(this)return sessions.ContainsKey(id);}
+    public bool IsActive(string id){lock(this){AudioSession s;return sessions.TryGetValue(id,out s) && clock.ElapsedMilliseconds-s.LastAudio<2000;}}
     public int Volume(string id){lock(this){int value;return levels.TryGetValue(id,out value)?value:100;}}
     public void SetVolume(string id,int value){
         lock(this){
@@ -221,17 +240,23 @@ sealed class Receiver : IDisposable {
         if(!challenges.TryGetValue(d.Id,out pending) || pending.Until<clock.ElapsedMilliseconds) return;
         var parts=pending.Text.Split('|');
         if(f[2]!=parts[1] || f[3]!=parts[4] || f[4]!=parts[2]) return;
+        if(pending.Finished) {
+            AudioSession current;
+            if(f[4]=="play" && (!sessions.TryGetValue(d.Id,out current) || current.Transcript!=pending.Text))return;
+            Reply("OK|"+B64(Mac(d.Key,"OK|"+pending.Text)),src);return;
+        }
         if(f[4]=="play") {
             if(sending)return;
             AudioSession existing;
             if(!sessions.TryGetValue(d.Id,out existing) || existing.Transcript!=pending.Text) {
                 RemoveSession(d.Id);
+                Diagnostics.Add("Защищённый аудиосеанс установлен");
                 sessions[d.Id]=new AudioSession(d,pending.Text,clock.ElapsedMilliseconds,Volume(d.Id));
             }
             udp.Client.ReceiveTimeout=10;
         }
-        // A finished challenge cannot reopen an expired audio session.
-        if(f[4]=="play") challenges.Remove(d.Id);
+        // Retransmit a lost final response, but never recreate a finished session.
+        pending.Finished=true;
         Reply("OK|"+B64(Mac(d.Key,"OK|"+pending.Text)),src);
     }
     void Audio(byte[] data,IPEndPoint src) {
@@ -239,7 +264,7 @@ sealed class Receiver : IDisposable {
         foreach(var id in sessions.Keys.ToArray()) {
             var session=sessions[id];
             try {if(!session.Accept(data,clock.ElapsedMilliseconds))continue;}
-            catch(InvalidOperationException) {RemoveSession(id);return;}
+            catch(InvalidOperationException) {Diagnostics.Add("Ошибка вывода аудио; сеанс сброшен");RemoveSession(id);return;}
             int seq=IPAddress.NetworkToHostOrder(BitConverter.ToInt32(data,12));
             if(seq%40==0) {
                 var ack=session.Acknowledge(data);
@@ -251,30 +276,45 @@ sealed class Receiver : IDisposable {
     void PumpSessions() {
         foreach(var id in sessions.Keys.ToArray()) {
             var session=sessions[id];
-            if(clock.ElapsedMilliseconds-session.LastAudio>2200) {RemoveSession(id);continue;}
-            try {session.Pump();}
-            catch(InvalidOperationException) {RemoveSession(id);}
+            if(clock.ElapsedMilliseconds-session.LastSeen>10000) {Diagnostics.Add("Истёк срок ожидания источника");RemoveSession(id);continue;}
+            try {session.Pump();session.Report(clock.ElapsedMilliseconds,Array.IndexOf(sessions.Keys.ToArray(),id)+1);}
+            catch(InvalidOperationException) {Diagnostics.Add("Ошибка вывода аудио; сеанс сброшен");RemoveSession(id);}
         }
     }
+    public string PlaybackOverview(){
+        lock(this){
+            if(sessions.Count==0)return Status;
+            return string.Join("\n\n",sessions.Select(entry=>devices[entry.Key].Name+"\n"+entry.Value.PlaybackInfo(clock.ElapsedMilliseconds)).ToArray());
+        }
+    }
+    public string DiagnosticSnapshot(){lock(this){return "Приёмник: "+Status+"\nАктивных сеансов: "+sessions.Count+"\n"+string.Join("\n",sessions.Values.Select((s,i)=>"Источник "+(i+1)+": "+s.Summary).ToArray());}}
     public void Run() {
         while(!closed) {
+            UdpClient reading=null;
             try {
                 lock(this) {
+                    while(!closed && !receiving)System.Threading.Monitor.Wait(this);
                     if(closed)return;
                     if(udp==null)udp=OpenSocket();
+                    reading=udp;
                 }
                 IPEndPoint src=new IPEndPoint(IPAddress.Any,0);
                 byte[] data=null;
-                try {data=udp.Receive(ref src);}
+                try {data=reading.Receive(ref src);}
                 catch(SocketException e) {
                     if(e.SocketErrorCode!=SocketError.TimedOut && e.SocketErrorCode!=SocketError.ConnectionReset)throw;
                 }
                 lock(this) {
                     if(closed)return;
+                    if(udp!=reading)continue;
                     PumpSessions();
+                    udp.Client.ReceiveTimeout=sessions.Count==0?500:10;
                     if(!sending)Status=sessions.Count==0?"Ожидание телефона":"Трансляция · источников: "+sessions.Count;
                     if(data==null)continue;
-                    if(data.Length==992)Audio(data,src);
+                    if(data.Length==21 && data[0]==80) {
+                        foreach(var session in sessions.Values){var pong=session.Probe(data,clock.ElapsedMilliseconds);if(pong!=null){udp.Send(pong,pong.Length,src);break;}}
+                    }
+                    else if(data.Length==992)Audio(data,src);
                     else if(data.Length<=768) {
                         try {Control(data,src);}
                         catch(FormatException) { }
@@ -282,15 +322,24 @@ sealed class Receiver : IDisposable {
                     }
                 }
             } catch(SocketException e) {
-                if(closed)return;
-                if(!RetryOnSameSocket(e.SocketErrorCode))DropSocket();
-                else Status="Восстанавливаем соединение…";
+                lock(this){
+                    if(closed)return;
+                    if(!receiving || udp!=reading)continue;
+                    Diagnostics.Add("Сеть: "+e.SocketErrorCode);
+                    if(!RetryOnSameSocket(e.SocketErrorCode))DropSocket();
+                    Status="Восстанавливаем соединение…";
+                }
                 WaitForNetwork();
             } catch(ObjectDisposedException) {
-                if(closed)return;
-                DropSocket();WaitForNetwork();
+                lock(this){
+                    if(closed)return;
+                    if(!receiving || udp!=reading)continue;
+                    DropSocket();
+                }
+                WaitForNetwork();
             }
         }
     }
-    public void Dispose() { lock(this) { closed=true; ClearRequest(); Reset(); if(udp!=null)udp.Close(); } }
+    public void Resume(){lock(this){if(!closed && receiving){Diagnostics.Add("Пробуждение ПК: пересоздание соединения");DropSocket();}}}
+    public void Dispose() { lock(this) { closed=true; DropSocket(); System.Threading.Monitor.PulseAll(this); } }
 }

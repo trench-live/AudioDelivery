@@ -8,35 +8,36 @@ using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.Windows.Forms;
 
-sealed class SignalMark : Control {
-    public SignalMark() { Size=new Size(50,50); AccessibleRole=AccessibleRole.Graphic; AccessibleName="AudioDelivery"; }
-    protected override void OnPaint(PaintEventArgs e) {
-        var g=e.Graphics; g.SmoothingMode=SmoothingMode.AntiAlias;
-        using(var fill=new SolidBrush(Color.FromArgb(197,249,214)))
-        using(var pen=new Pen(Color.FromArgb(25,62,48),3)) {
-            g.FillEllipse(fill,1,1,46,46); pen.StartCap=pen.EndCap=LineCap.Round;
-            int[] heights={8,17,27,14,7};
-            for(int i=0;i<5;i++)g.DrawLine(pen,12+i*6,24-heights[i]/2,12+i*6,24+heights[i]/2);
+sealed class Surface : Panel {
+    public Surface(){BackColor=Color.White;}
+    protected override void OnResize(EventArgs e){base.OnResize(e);if(Width<24||Height<24)return;
+        using(var path=new GraphicsPath()){
+            int d=24;path.AddArc(0,0,d,d,180,90);path.AddArc(Width-d,0,d,d,270,90);path.AddArc(Width-d,Height-d,d,d,0,90);path.AddArc(0,Height-d,d,d,90,90);path.CloseFigure();
+            var previous=Region;Region=new Region(path);if(previous!=null)previous.Dispose();
         }
     }
 }
-sealed class PanelWindow : Form {
+sealed class PanelWindow : UiWindow {
     static readonly Color Paper=Color.FromArgb(246,248,245), Ink=Color.FromArgb(27,44,38),
         Muted=Color.FromArgb(83,99,90), Green=Color.FromArgb(28,83,61);
     readonly Receiver receiver;
+    DiagnosticsView diagnostics;
+    DateTime diagnosticRefresh;
     readonly Label title,detail;
-    readonly FlowLayoutPanel rows;
+    readonly ScrollArea rows;
     readonly Panel card;
     readonly Button accept,reject;
     readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer {Interval=300};
     Device[] entries;
     readonly Dictionary<string,Label> sourceStates=new Dictionary<string,Label>();
     readonly Destinations destinations;
-    readonly ComboBox target=new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList};
+    readonly UiSelect target=new UiSelect();
+    readonly UiSlider gain=new UiSlider(OutputGain.MaximumDb,1," дБ"){AccessibleName="Усиление исходящего звука"};
+    readonly Label gainValue=Caption("0 дБ",10,Green,true);
     readonly Button transmit=ActionButton("Передавать",true);
     readonly Button addPc=ActionButton("Добавить ПК",false);
     readonly Button forgetPc=ActionButton("Забыть",false);
-    readonly Label sendState=Caption("Выберите компьютер для передачи системного звука.",10,Muted);
+    readonly Label sendState=Caption("",10,Muted);
     PcSender sender;
     bool pairing;
     int operation;
@@ -45,61 +46,100 @@ sealed class PanelWindow : Form {
         return new Label {Text=text,Font=new Font("Segoe UI",size,bold?FontStyle.Bold:FontStyle.Regular),
             ForeColor=color,AutoEllipsis=true,TextAlign=ContentAlignment.MiddleLeft};
     }
-    static Button ActionButton(string text,bool primary) {
-        var button=new Button {Text=text,FlatStyle=FlatStyle.Flat,BackColor=primary?Green:Color.White,
-            ForeColor=primary?Color.White:Muted,Font=new Font("Segoe UI",10),Cursor=Cursors.Hand,Height=36};
-        button.FlatAppearance.BorderSize=primary?0:1;button.FlatAppearance.BorderColor=Color.FromArgb(214,222,216);
-        return button;
-    }
-    public PanelWindow(Receiver r) {
+    static Button ActionButton(string text,bool primary) {return new UiButton {Text=text,Primary=primary};}
+    public PanelWindow(Receiver r):base("AudioDelivery",480,708) {
         receiver=r;
         destinations=new Destinations(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"AudioDelivery"));
-        Text="AudioDelivery";BackColor=Paper;ForeColor=Ink;
-        AutoScaleMode=AutoScaleMode.Dpi;AutoScaleDimensions=new SizeF(96,96);
-        ClientSize=new Size(490,650);FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;
         StartPosition=FormStartPosition.CenterScreen;
-        var mark=new SignalMark {Location=new Point(24,22)}; Controls.Add(mark);
-        var brand=Caption("AudioDelivery",19,Ink,true);brand.SetBounds(86,19,370,34);Controls.Add(brand);
-        var machine=Caption(Environment.MachineName,10,Muted);machine.SetBounds(87,53,370,24);Controls.Add(machine);
-        card=new Panel {BackColor=Color.White};card.SetBounds(24,96,442,156);Controls.Add(card);
-        var accent=new Panel {BackColor=Green};accent.SetBounds(0,0,4,156);card.Controls.Add(accent);
-        title=Caption("",19,Ink,true);title.SetBounds(20,14,405,40);card.Controls.Add(title);
-        detail=Caption("",11,Muted);detail.SetBounds(21,54,399,46);card.Controls.Add(detail);
-        accept=ActionButton("Подключить",true);accept.SetBounds(20,106,125,36);card.Controls.Add(accept);
-        reject=ActionButton("Отклонить",false);reject.SetBounds(153,106,110,36);card.Controls.Add(reject);
+        var minimize=new UiButton {Glyph="minus",AccessibleName="Свернуть"};minimize.SetBounds(394,12,30,28);Controls.Add(minimize);minimize.Click+=(s,e)=>WindowState=FormWindowState.Minimized;
+        var mark=new PictureBox {Image=UI.Logo,SizeMode=PictureBoxSizeMode.Zoom};mark.SetBounds(24,62,48,48);Controls.Add(mark);
+        var brand=Caption("AudioDelivery",21,Ink,true);brand.SetBounds(86,61,300,48);Controls.Add(brand);
+        var settings=new UiButton {Glyph="settings",AccessibleName="Настройки"};settings.SetBounds(414,66,40,40);Controls.Add(settings);settings.Click+=(s,e)=>DesktopHost.Settings(this);
+        card=new Surface();card.SetBounds(24,132,432,138);Controls.Add(card);
+        title=Caption("",19,Ink,true);title.SetBounds(20,12,392,38);card.Controls.Add(title);
+        detail=Caption("",10,Muted);detail.SetBounds(20,51,392,30);card.Controls.Add(detail);
+        accept=ActionButton("Подключить",true);accept.SetBounds(20,88,135,34);card.Controls.Add(accept);
+        reject=ActionButton("Отклонить",false);reject.SetBounds(165,88,122,34);card.Controls.Add(reject);
         accept.Click+=(s,e)=>Decide(true);reject.Click+=(s,e)=>Decide(false);
-        var heading=Caption("Источники звука",12,Ink,true);heading.SetBounds(24,267,430,30);Controls.Add(heading);
-        rows=new FlowLayoutPanel {FlowDirection=FlowDirection.TopDown,WrapContents=false,AutoScroll=true};
-        rows.SetBounds(24,303,442,160);
-        var sendingHeading=Caption("Передача на другой ПК",12,Ink,true);sendingHeading.SetBounds(24,480,442,28);Controls.Add(sendingHeading);
-        target.SetBounds(24,518,274,30);target.Font=new Font("Segoe UI",11);Controls.Add(target);
-        transmit.SetBounds(310,515,156,36);Controls.Add(transmit);
-        addPc.SetBounds(24,557,132,34);Controls.Add(addPc);
-        forgetPc.SetBounds(166,557,90,34);Controls.Add(forgetPc);
-        sendState.SetBounds(24,598,442,43);Controls.Add(sendState);
+        var heading=Caption("Устройства",12,Ink,true);heading.SetBounds(24,286,194,28);Controls.Add(heading);
+        var receiveSwitch=new UiSwitch {Text="Принимать звук",Checked=receiver.Receiving,BackColor=Paper,Font=heading.Font};
+        receiveSwitch.SetBounds(248,282,208,36);Controls.Add(receiveSwitch);
+        receiveSwitch.Click+=(s,e)=>{
+            try{receiver.SetReceiving(receiveSwitch.Checked);}
+            catch(Exception ex){receiveSwitch.Checked=receiver.Receiving;UI.Error(this,ex.Message);}
+            RefreshDevices();
+        };
+        rows=new ScrollArea();rows.SetBounds(24,322,432,178);Controls.Add(rows);
+        var sendingHeading=Caption("Передача",12,Ink,true);sendingHeading.SetBounds(24,514,110,28);Controls.Add(sendingHeading);
+        var gainLabel=Caption("Усиление",10,Muted);gainLabel.SetBounds(141,514,78,28);Controls.Add(gainLabel);
+        gain.SetBounds(221,510,166,36);Controls.Add(gain);
+        gainValue.TextAlign=ContentAlignment.MiddleRight;
+        gainValue.SetBounds(388,514,68,28);Controls.Add(gainValue);
+        gain.ValueChanged+=(s,e)=>{
+            var d=target.SelectedItem as Destination;
+            if(d!=null)d.GainDb=gain.Value;
+            gainValue.Text=gain.Value==0?"0 дБ":"+"+gain.Value+" дБ";
+        };
+        gain.MouseCaptureChanged+=(s,e)=>{if(!gain.Capture)SaveGain();};
+        gain.KeyUp+=(s,e)=>SaveGain();
+        target.SetBounds(24,552,256,40);Controls.Add(target);
+        transmit.SetBounds(290,552,166,40);Controls.Add(transmit);
+        addPc.Text="Добавить";addPc.SetBounds(24,604,104,34);Controls.Add(addPc);
+        forgetPc.Text="Удалить";forgetPc.SetBounds(136,604,96,34);Controls.Add(forgetPc);
+        sendState.SetBounds(242,602,214,36);Controls.Add(sendState);
         ReloadTargets();
+        LoadGain();
         target.SelectedIndexChanged+=(s,e)=>{
             if(sender!=null)StopSending();
+            LoadGain();
             var d=target.SelectedItem as Destination;
             if(d!=null)try{destinations.Select(d.Id);}catch(Exception ex){sendState.Text=ex.Message;}
         };
         addPc.Click+=async(s,e)=>await AddComputer();
         forgetPc.Click+=(s,e)=>{
             var d=target.SelectedItem as Destination;if(d==null)return;
-            if(MessageBox.Show("Забыть "+d.Name+"?",Text,MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
+            if(!UI.Confirm(this,d.Name))return;
             StopSending();
-            try{destinations.Forget(d);ReloadTargets();}catch(Exception ex){MessageBox.Show(ex.Message,Text);}
+            try{destinations.Forget(d);ReloadTargets();}catch(Exception ex){UI.Error(this,ex.Message);}
         };
         transmit.Click+=(s,e)=>{
             if(sender!=null){StopSending();return;}
             var d=target.SelectedItem as Destination;if(d==null)return;
             sender=new PcSender(d,receiver);sender.Start();transmit.Text="Остановить";
-        };Controls.Add(rows);
+        };
+        var mainView=new Panel {Bounds=new Rectangle(0,180,480,528),BackColor=Paper};
+        var mainControls=Controls.Cast<Control>().Where(c=>c.Top>=132).ToArray();
+        foreach(var control in mainControls){Controls.Remove(control);control.Top-=132;mainView.Controls.Add(control);}Controls.Add(mainView);
+        diagnostics=new DiagnosticsView(
+            ()=>sender==null?receiver.PlaybackOverview():sender.Status+"\n"+sender.Details,
+            ()=>sender==null?receiver.DiagnosticSnapshot():sender.Status+"\n"+sender.Details
+        ){Bounds=mainView.Bounds,Visible=false};Controls.Add(diagnostics);
+        var soundTab=new UiButton {Text="Звук",Primary=true};soundTab.SetBounds(24,128,208,38);Controls.Add(soundTab);
+        var diagnosticTab=new UiButton {Text="Диагностика"};diagnosticTab.SetBounds(240,128,216,38);Controls.Add(diagnosticTab);
+        soundTab.Click+=(s,e)=>{diagnostics.Visible=false;mainView.Visible=true;soundTab.Primary=true;diagnosticTab.Primary=false;soundTab.Invalidate();diagnosticTab.Invalidate();};
+        diagnosticTab.Click+=(s,e)=>{mainView.Visible=false;diagnostics.Visible=true;soundTab.Primary=false;diagnosticTab.Primary=true;soundTab.Invalidate();diagnosticTab.Invalidate();diagnostics.RefreshData();};
+        VisibleChanged+=(s,e)=>{timer.Enabled=Visible;if(Visible)RefreshDevices();};
         timer.Tick+=(s,e)=>RefreshDevices();timer.Start();RefreshDevices();
-        FormClosed+=(s,e)=>{operation++;timer.Dispose();StopSending();};
+        FormClosed+=(s,e)=>{operation++;timer.Dispose();StopSending();Diagnostics.Flush();};
+    }
+    void LoadGain(){
+        var d=target.SelectedItem as Destination;
+        gain.Enabled=d!=null;
+        if(d==null){gain.Value=0;return;}
+        try{d.GainDb=destinations.ReadGain(d);}
+        catch(IOException){sendState.Text="Не удалось загрузить усиление";}
+        catch(UnauthorizedAccessException){sendState.Text="Нет доступа к настройкам";}
+        gain.Value=d.GainDb;
+    }
+    void SaveGain(){
+        var d=target.SelectedItem as Destination;
+        if(d==null)return;
+        try{destinations.SaveGain(d);}
+        catch(IOException){UI.Error(this,"Не удалось сохранить усиление.");}
+        catch(UnauthorizedAccessException){UI.Error(this,"Нет доступа к настройкам.");}
     }
     void ReloadTargets(){
-        target.Items.Clear();foreach(var d in destinations.Items)target.Items.Add(d);
+        target.Items.Clear();target.SelectedItem=null;foreach(var d in destinations.Items)target.Items.Add(d);
         if(target.Items.Count>0){
             var selected=destinations.Items.FirstOrDefault(d=>d.Id==destinations.Selected);
             target.SelectedItem=selected ?? destinations.Items.Last();
@@ -111,15 +151,15 @@ sealed class PanelWindow : Form {
         pairing=true;int ticket=++operation;
         Form approval=null;
         try{
-            sendState.Text="Поиск компьютеров…";
+            sendState.Text="Поиск устройств…";
             var found=await Task.Run(()=>{using(var link=new PcLink())return link.Discover(receiver.PcId);});
             if(ticket!=operation)return;
-            if(found.Length==0)throw new IOException("Откройте AudioDelivery на другом ПК в той же сети.");
+            if(found.Length==0)throw new IOException("Включите приём на телефоне или ПК в той же сети.");
             Destination selected=found[0];
             if(found.Length>1){
-                using(var choose=new Form {Text="Выберите компьютер",ClientSize=new Size(360,230),StartPosition=FormStartPosition.CenterParent}){
-                    var list=new ListBox {Dock=DockStyle.Fill};list.Items.AddRange(found);
-                    var ok=ActionButton("Выбрать",true);ok.Dock=DockStyle.Bottom;ok.DialogResult=DialogResult.OK;
+                using(var choose=new UiWindow("Выберите устройство",380,300)){
+                    var list=new UiSelect();list.SetBounds(24,78,332,42);list.Items.AddRange(found);list.SelectedItem=found[0];
+                    var ok=ActionButton("Выбрать",true);ok.SetBounds(232,232,124,40);ok.DialogResult=DialogResult.OK;
                     choose.Controls.Add(list);choose.Controls.Add(ok);
                     if(choose.ShowDialog(this)!=DialogResult.OK||list.SelectedItem==null)return;
                     selected=(Destination)list.SelectedItem;
@@ -128,9 +168,9 @@ sealed class PanelWindow : Form {
             var pc=selected;
             string digits=await Task.Run(()=>{using(var link=new PcLink())return link.BeginPair(pc);});
             if(ticket!=operation)return;
-            approval=new Form {Text=pc.Name,ClientSize=new Size(410,170),BackColor=Paper,StartPosition=FormStartPosition.CenterParent};
-            var number=Caption(digits.Substring(0,3)+"  "+digits.Substring(3),28,Ink,true);number.SetBounds(24,20,360,50);
-            var help=Caption("Сверьте цифры и нажмите «Подключить» на принимающем компьютере.",11,Muted);help.SetBounds(24,80,360,65);
+            approval=new UiWindow(pc.Name,410,210);
+            var number=Caption(digits.Substring(0,3)+"  "+digits.Substring(3),28,Ink,true);number.SetBounds(24,64,360,50);
+            var help=Caption("Сверьте код и подтвердите на приёмнике.",11,Muted);help.SetBounds(24,124,360,60);
             approval.Controls.Add(number);approval.Controls.Add(help);approval.Show(this);
             bool cancelled=false;approval.FormClosed+=(s,e)=>cancelled=true;
             var deadline=DateTime.UtcNow.AddSeconds(45);bool approved=false;
@@ -143,49 +183,50 @@ sealed class PanelWindow : Form {
             }
             if(ticket!=operation||cancelled)return;
             if(!approved)throw new IOException("Запрос не подтверждён.");
-            destinations.Add(pc);ReloadTargets();sendState.Text="Сохранён компьютер "+pc.Name;
-        }catch(Exception e){if(ticket==operation){sendState.Text="Подключение не завершено";MessageBox.Show(this,e.Message,Text);}}
+            destinations.Add(pc);ReloadTargets();sendState.Text="Подключён";
+        }catch(Exception e){if(ticket==operation){sendState.Text="Подключение не завершено";UI.Error(this,e.Message);}}
         finally{if(approval!=null)approval.Dispose();pairing=false;}
     }
     void Decide(bool allow) {
-        try {receiver.Decide(shown,allow); RefreshDevices();}catch(Exception e){MessageBox.Show(e.Message,Text);}
+        try {receiver.Decide(shown,allow); RefreshDevices();}catch(Exception e){UI.Error(this,e.Message);}
     }
     void RefreshDevices() {
+        if(diagnostics!=null && diagnostics.Visible && DateTime.UtcNow>=diagnosticRefresh){diagnosticRefresh=DateTime.UtcNow.AddSeconds(1);diagnostics.RefreshData();}
         addPc.Enabled=!pairing && sender==null;
         target.Enabled=!pairing && sender==null;
         transmit.Enabled=!pairing && target.SelectedItem!=null;
         forgetPc.Enabled=!pairing && target.SelectedItem!=null;
         if(sender!=null)sendState.Text=sender.Status;
-        foreach(var entry in sourceStates)entry.Value.Text=receiver.IsActive(entry.Key)?"Принимаем звук":"Ожидание";
+        foreach(var entry in sourceStates)entry.Value.Text=receiver.IsActive(entry.Key)?"В эфире":"Ожидание";
         shown=receiver.Digits;
         var saved=receiver.Devices();
         bool request=shown!=null;
         accept.Visible=reject.Visible=request;
         if(request) {
             title.Text=shown.Substring(0,3)+"  "+shown.Substring(3);
-            detail.Text= "Сверьте цифры на устройстве "+receiver.PendingName+".";
+            detail.Text=receiver.PendingName+" · сверьте код";
         } else {
             bool idle=receiver.Status=="Ожидание телефона";
-            title.Text=idle?"Готов к подключению":receiver.Status.StartsWith("Трансляция")?"Принимаем звук":sender!=null?(sender.Connected?"Передаём звук":"Подключение…"):receiver.Status.StartsWith("Восстанавливаем")?"Восстанавливаем связь":"Приёмник недоступен";
-            detail.Text=sender!=null?sender.Status:idle?(saved.Length==0?"На источнике звука откройте AudioDelivery и нажмите «Добавить ПК».":"Включите передачу на телефоне или другом компьютере."):receiver.Status;
+            title.Text=sender==null && !receiver.Receiving?"Приём выключен":idle?"Готов":receiver.Status.StartsWith("Трансляция")?"Принимаем":sender!=null?(sender.Connected?"Передаём":"Подключение…"):receiver.Status.StartsWith("Восстанавливаем")?"Восстанавливаем связь":"Приёмник недоступен";
+            detail.Text=sender!=null?sender.Status:idle || !receiver.Receiving?Environment.MachineName:receiver.Status;
         }
-        int height=request?156:109;card.Height=height;
+        card.Height=138;
         if(entries!=null && entries.SequenceEqual(saved))return;
         entries=saved;sourceStates.Clear();
-        while(rows.Controls.Count>0)rows.Controls[0].Dispose();
-        if(saved.Length==0){var empty=Caption("Добавьте телефон или другой компьютер",10,Muted);empty.Size=new Size(403,34);rows.Controls.Add(empty);}
+        while(rows.Content.Controls.Count>0)rows.Content.Controls[0].Dispose();
+        if(saved.Length==0){var empty=Caption("Нет устройств",10,Muted);empty.Size=new Size(403,34);rows.Content.Controls.Add(empty);}
         foreach(var device in saved) {
-            var row=new Panel {Size=new Size(408,85),Margin=new Padding(0,0,0,4)};
-            var name=Caption(device.Name,11,Ink);name.SetBounds(0,0,290,30);row.Controls.Add(name);
-            var forget=ActionButton("Забыть",false);forget.SetBounds(315,0,89,34);row.Controls.Add(forget);
-            forget.Click+=(s,e)=>{if(MessageBox.Show("Забыть "+device.Name+"?",Text,MessageBoxButtons.YesNo)==DialogResult.Yes)
-                try {receiver.Forget(device.Id);} catch(Exception ex){MessageBox.Show(ex.Message,Text);}};
-            var volume=new TrackBar {Minimum=0,Maximum=100,Value=receiver.Volume(device.Id),TickStyle=TickStyle.None,SmallChange=5,LargeChange=10};
-            volume.SetBounds(0,34,290,40);row.Controls.Add(volume);
+            var row=new Surface {Size=new Size(412,80),Margin=new Padding(0,0,0,8)};
+            var name=Caption(device.Name,11,Ink);name.SetBounds(12,0,278,30);row.Controls.Add(name);
+            var forget=new UiButton {Glyph="close",AccessibleName="Удалить "+device.Name};forget.SetBounds(370,10,30,28);row.Controls.Add(forget);
+            forget.Click+=(s,e)=>{if(UI.Confirm(this,device.Name))
+                try {receiver.Forget(device.Id);} catch(Exception ex){UI.Error(this,ex.Message);}};
+            var volume=new UiSlider {Value=receiver.Volume(device.Id),BackColor=Color.White};
+            volume.SetBounds(8,34,282,40);row.Controls.Add(volume);
             volume.ValueChanged+=(s,e)=>receiver.SetVolume(device.Id,volume.Value);
-            var activity=Caption("",9,Muted);activity.SetBounds(315,38,90,30);row.Controls.Add(activity);
+            var activity=Caption("",9,Muted);activity.SetBounds(300,40,100,26);row.Controls.Add(activity);
             sourceStates[device.Id]=activity;
-            rows.Controls.Add(row);
+            rows.Content.Controls.Add(row);
         }
     }
     [STAThread]
@@ -193,10 +234,15 @@ sealed class PanelWindow : Form {
         Application.EnableVisualStyles();
         try {
             string folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"AudioDelivery");
+            bool first;
+            using(var instance=new Mutex(true,"Local\\AudioDelivery.Instance",out first))
+            using(var reopen=new EventWaitHandle(false,EventResetMode.AutoReset,"Local\\AudioDelivery.Open")) {
+            if(!first){reopen.Set();return;}
             using(var r=new Receiver(Path.Combine(folder,"devices.dat"),Receiver.Port)) {
                 var worker=new Thread(r.Run) {IsBackground=true};worker.Start();
-                Application.Run(new PanelWindow(r));
+                using(var panel=new PanelWindow(r))using(var host=new DesktopHost(panel,r,reopen))Application.Run(panel);
             }
-        } catch(Exception e){MessageBox.Show(e.Message,"AudioDelivery");}
+            }
+        } catch(Exception e){UI.Error(null,e.Message);}
     }
 }

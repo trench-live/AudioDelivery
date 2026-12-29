@@ -39,7 +39,9 @@ sealed class Output : IDisposable
     readonly byte[] block = new byte[BlockBytes];
     readonly Dictionary<int,byte[]> pending = new Dictionary<int,byte[]>();
     int next, newest, target = 16;
-    public int Missing, Restarts;
+    public int Missing, Restarts, Late, Discarded, Resets;
+
+    public int QueueMs {get{return Math.Max(0,newest-next+1)*5+(int)Math.Max(0,playUntil-playback.ElapsedMilliseconds);}}
     public int Volume=100;
     public int BufferMs { get { return target * 5; } }
     static readonly int size = Marshal.SizeOf(typeof(Header));
@@ -64,16 +66,19 @@ sealed class Output : IDisposable
         } catch { Dispose(); throw; }
     }
     public void Add(int seq, byte[] packet) {
-        int ahead = unchecked(seq-next);
-        if (ahead < 0) return;
-        if (ahead > 48) {
-            // Bound latency after a long interruption, retaining the most recent packets.
-            int first = unchecked(seq-target+1);
-            foreach (int key in new List<int>(pending.Keys))
-                if (unchecked(key-first) < 0) pending.Remove(key);
-            next = first;
+        if (seq < next) {Late++;return;}
+        newest=Math.Max(newest,seq);
+        long deviceMs=Math.Max(0,playUntil-playback.ElapsedMilliseconds);
+        if (((long)newest-next+1)*5+deviceMs>240) {
+            // Keep the newest contiguous time window and let submitted blocks finish.
+            // Resetting waveOut here would turn each Wi-Fi burst into another pause.
+            next=newest-target+1;
+            var expired=new List<int>();
+            foreach(int number in pending.Keys)if(number<next)expired.Add(number);
+            foreach(int number in expired)pending.Remove(number);
+            Discarded+=expired.Count;Resets++;
+            if(seq<next){Late++;return;}
         }
-        if (unchecked(seq-newest) > 0) newest = seq;
         pending[seq] = packet;
     }
     public void Pump() {
@@ -93,7 +98,7 @@ sealed class Output : IDisposable
             if (span < target) return;
             playUntil = now;
         }
-        while (queued < slots.Length && span >= FramesPerBlock) {
+        while (queued < slots.Length && span >= FramesPerBlock && (priming || playUntil-now<60)) {
             // Give out-of-order packets another device block to arrive when possible.
             if (!priming && playUntil-now >= 30 && span < FramesPerBlock*2) break;
             for (int i=0; i<FramesPerBlock; i++) {
@@ -119,6 +124,7 @@ sealed class Output : IDisposable
             queued++;
             playUntil = Math.Max(now,playUntil) + FramesPerBlock*5;
             span -= FramesPerBlock;
+            if(playUntil-now>=60)break;
         }
         if (priming && queued > 0) { Check(waveOutRestart(device)); priming = false; }
     }

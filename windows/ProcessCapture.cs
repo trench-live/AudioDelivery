@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
-using NAudio.Wave;
 
 // Windows process loopback captures the mix before the endpoint's master mute.
 // Excluding this process also excludes audio played by the receiver itself.
@@ -75,12 +74,10 @@ public sealed class ProcessCapture : IDisposable {
     [DllImport("Mmdevapi.dll",CharSet=CharSet.Unicode)]
     static extern int ActivateAudioInterfaceAsync(string path,ref Guid iid,ref BlobVariant parameters,
         [MarshalAs(UnmanagedType.Interface)]Completed handler,out Operation operation);
-    readonly BufferedWaveProvider buffer=new BufferedWaveProvider(new WaveFormat(48000,16,2)){
-        BufferDuration=TimeSpan.FromMilliseconds(200),DiscardOnBufferOverflow=true,ReadFully=true};
+    readonly CaptureQueue buffer=new CaptureQueue();
     Client client;
     Capture capture;
     AutoResetEvent ready;
-    byte[] scratch=new byte[38400];
     bool started,comInitialized;
     [DllImport("ole32.dll")] static extern int CoInitializeEx(IntPtr reserved,uint mode);
     [DllImport("ole32.dll")] static extern void CoUninitialize();
@@ -122,17 +119,13 @@ public sealed class ProcessCapture : IDisposable {
         while(frames>0){
             IntPtr data;uint count,flags;ulong position,qpc;
             Check(capture.GetBuffer(out data,out count,out flags,out position,out qpc));
-            try{
-                int bytes=checked((int)count*4);
-                if(scratch.Length<bytes)scratch=new byte[bytes];
-                if((flags&2)!=0)Array.Clear(scratch,0,bytes);else Marshal.Copy(data,scratch,0,bytes);
-                buffer.AddSamples(scratch,0,bytes);
-            }finally{Check(capture.ReleaseBuffer(count));}
+            try{buffer.Add(data,checked((int)count),(flags&2)!=0);}
+            finally{Check(capture.ReleaseBuffer(count));}
             Check(capture.GetNextPacketSize(out frames));
         }
-        buffer.Read(pcm,0,pcm.Length);
+        buffer.Read(pcm);
     }
-    public void Clear(){buffer.ClearBuffer();}
+    public void Clear(){buffer.Clear();}
     public void Dispose(){
         if(client!=null&&started){client.Stop();started=false;}
         if(capture!=null){Marshal.ReleaseComObject(capture);capture=null;}
