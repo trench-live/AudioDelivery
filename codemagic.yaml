@@ -1,0 +1,42 @@
+workflows:
+  iphone:
+    name: AudioDelivery for iPhone
+    instance_type: mac_mini_m2
+    max_build_duration: 15
+    environment:
+      xcode: "27.2"
+    scripts:
+      - name: Compile the iPhone app
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          app=build/iphone/Payload/AudioDelivery.app
+          mkdir -p "$app"
+          xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library \
+            -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios27.0 \
+            -O -whole-module-optimization -module-name AudioDelivery \
+            ios/AudioDelivery/AudioDeliveryApp.swift ios/AudioDelivery/ScreenAudio.swift \
+            ios/AudioDelivery/DeliveryClient.swift -o "$app/AudioDelivery"
+          xcrun lipo "$app/AudioDelivery" -verify_arch arm64
+      - name: Package the IPA for AltServer
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          app=build/iphone/Payload/AudioDelivery.app
+          cp ios/AudioDelivery/Info.plist "$app/"
+          plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$app/Info.plist"
+          plutil -lint "$app/Info.plist"
+          cp assets/app.png "$app/Brand.png"
+          sips -z 120 120 assets/app.png --out "$app/AppIcon60x60@2x.png"
+          sips -z 180 180 assets/app.png --out "$app/AppIcon60x60@3x.png"
+          # AltServer replaces this ad hoc signature on the user's PC.
+          codesign --force --sign - --timestamp=none "$app"
+          codesign --verify --strict "$app"
+          cd build/iphone
+          zip -qrX AudioDelivery.ipa Payload
+          unzip -t AudioDelivery.ipa
+          shasum -a 256 AudioDelivery.ipa
+    artifacts:
+      - build/iphone/AudioDelivery.ipa
