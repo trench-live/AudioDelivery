@@ -44,7 +44,6 @@ final class ScreenAudio: NSObject, SCContentSharingPickerObserver, SCStreamDeleg
         var options = SCContentSharingPickerConfiguration()
         options.showsMicrophoneControl = false
         options.showsCameraControl = false
-        options.allowsChangingSelectedContent = false
         picker.defaultConfiguration = options
         selecting = true
         picker.add(self)
@@ -89,7 +88,6 @@ final class ScreenAudio: NSObject, SCContentSharingPickerObserver, SCStreamDeleg
     private func begin(_ filter: SCContentFilter) {
         let config = SCStreamConfiguration()
         config.capturesAudio = true
-        config.captureMicrophone = false
         config.excludesCurrentProcessAudio = true
         config.sampleRate = 48_000
         config.channelCount = 2
