@@ -11,6 +11,12 @@ using System.Collections.Generic;
 sealed class Device {
     public string Id, Name;
     public byte[] Key;
+    public override string ToString(){return Id.Substring(0,6)+" · "+Name;}
+}
+
+sealed class PairRequest {
+    public readonly string Name,Digits;
+    internal PairRequest(string name,string digits){Name=name;Digits=digits;}
 }
 
 sealed class Receiver : IDisposable {
@@ -21,7 +27,10 @@ sealed class Receiver : IDisposable {
     readonly Dictionary<string,Device> devices = new Dictionary<string,Device>();
     readonly Stopwatch clock = Stopwatch.StartNew();
     internal readonly string PcId;
-    Device invite;
+    Device invite,replacement;
+    PairRequest request;
+    bool approved;
+    string pairingError;
     readonly Dictionary<string,AudioSession> sessions=new Dictionary<string,AudioSession>();
     readonly Dictionary<string,int> levels=new Dictionary<string,int>();
     bool sending;
@@ -95,11 +104,13 @@ sealed class Receiver : IDisposable {
             System.Threading.Monitor.PulseAll(this);
         }
     }
-    void Save() {
+    void Save(Device add=null,Device remove=null) {
         Directory.CreateDirectory(Path.GetDirectoryName(file));
         using (var mem = new MemoryStream()) using (var w = new BinaryWriter(mem)) {
             w.Write(PcId);
-            foreach (var d in devices.Values) { w.Write(d.Id); w.Write(d.Name); w.Write(d.Key); }
+            var snapshot=devices.Values.Where(d=>d!=remove);
+            if(add!=null)snapshot=snapshot.Concat(new[]{add});
+            foreach (var d in snapshot) { w.Write(d.Id); w.Write(d.Name); w.Write(d.Key); }
             w.Flush();
             File.WriteAllBytes(file+".new",ProtectedData.Protect(mem.ToArray(),null,DataProtectionScope.CurrentUser));
             if (File.Exists(file)) File.Replace(file+".new",file,null);
@@ -123,23 +134,64 @@ sealed class Receiver : IDisposable {
     }
     // One pending commitment at a time. The phone commits to its random key
     // before seeing our challenge. The displayed digits bind both identities.
-    string commitment, phoneLabel, offer, digits;
+    string commitment, offer;
     RSACryptoServiceProvider rsa;
-    public string Digits { get { lock(this) return clock.ElapsedMilliseconds<expires ? digits : null; } }
-    public string PendingName { get { lock(this) return phoneLabel; } }
+    public PairRequest Pending { get { lock(this) return clock.ElapsedMilliseconds<expires && !approved ? request : null; } }
+    public string Digits { get { var current=Pending;return current==null?null:current.Digits; } }
+    public string TakePairingError(){lock(this){var error=pairingError;pairingError=null;return error;}}
+    bool CanReplace(Device old) {
+        Device saved;
+        return old!=null && invite!=null && old.Name==invite.Name &&
+            devices.TryGetValue(old.Id,out saved) && old==saved && !sessions.ContainsKey(old.Id);
+    }
+    public Device[] Replacements(PairRequest displayed){
+        lock(this)return displayed!=null && displayed==Pending
+            ? devices.Values.Where(CanReplace).ToArray() : new Device[0];
+    }
     public void Decide(string displayed,bool allow) {
+        var current=Pending;
+        if(current!=null && current.Digits==displayed)Decide(current,allow,null);
+    }
+    public bool Decide(PairRequest displayed,bool allow,Device replace) {
         lock(this) {
-            if(digits==null || digits!=displayed || clock.ElapsedMilliseconds>=expires) return;
-            if(allow) {
-                devices.Add(invite.Id,invite);
-                try { Save(); } catch { devices.Remove(invite.Id); throw; }
-            }
-            ClearRequest();
+            if(displayed==null || displayed!=Pending)return false;
+            if(!allow){ClearRequest();return true;}
+            if(replace!=null && !CanReplace(replace))return false;
+            // Approval only permits an authenticated pairing handshake. Keep
+            // the old device until the sender proves it is still participating.
+            approved=true;
+            replacement=replace;
+            expires=Math.Min(expires,clock.ElapsedMilliseconds+10000);
+            return true;
         }
+    }
+    bool FailPairing(string reason) {
+        pairingError=reason;
+        ClearRequest();
+        return false;
+    }
+    // Called with the receiver lock held, before the first OK. An old device
+    // can start streaming while the user is comparing the codes.
+    bool CommitPairing(){
+        if(replacement!=null && !CanReplace(replacement))
+            return FailPairing("Устройство уже подключилось или было удалено. Повторите сопряжение.");
+        const string failed="Не удалось сохранить сопряжение. Проверьте доступ к папке приложения.";
+        try{Save(invite,replacement);}
+        catch(IOException){return FailPairing(failed);}
+        catch(UnauthorizedAccessException){return FailPairing(failed);}
+        catch(CryptographicException){return FailPairing(failed);}
+        devices.Add(invite.Id,invite);
+        if(replacement!=null){
+            levels[invite.Id]=Volume(replacement.Id);
+            RemoveDevice(replacement.Id);
+        }
+        ClearRequest();
+        return true;
     }
     void ClearRequest() {
         if(rsa!=null) rsa.Dispose();
-        rsa=null; invite=null; commitment=null; digits=null; offer=null; phoneLabel=null;
+        if(invite!=null && !devices.ContainsKey(invite.Id))challenges.Remove(invite.Id);
+        rsa=null; invite=null; commitment=null; request=null; offer=null; replacement=null;approved=false;
     }
     void Pairing(string[] f,IPEndPoint src) {
         if(commitment!=null && clock.ElapsedMilliseconds>=expires) ClearRequest();
@@ -154,8 +206,8 @@ sealed class Receiver : IDisposable {
                 var provider=new CspParameters { Flags=CspProviderFlags.CreateEphemeralKey };
                 rsa=new RSACryptoServiceProvider(2048,provider);
                 var pub=rsa.ExportParameters(false);
-                commitment=f[2]; phoneLabel=Encoding.UTF8.GetString(label);
-                invite=new Device { Id=Guid.NewGuid().ToString("N"),Name=phoneLabel };
+                commitment=f[2];
+                invite=new Device { Id=Guid.NewGuid().ToString("N"),Name=Encoding.UTF8.GetString(label) };
                 offer=String.Join("|","KEY",PcId,pcName,invite.Id,commitment,f[3],
                     B64(RandomBytes(16)),B64(pub.Modulus),B64(pub.Exponent));
                 expires=clock.ElapsedMilliseconds+45000;
@@ -164,7 +216,7 @@ sealed class Receiver : IDisposable {
             return;
         }
         if(f.Length!=3 || f[0]!="OPEN" || invite==null || invite.Id!=f[1]) return;
-        if(digits==null) {
+        if(request==null) {
             var cipher=Convert.FromBase64String(f[2]);
             if(cipher.Length!=256) return;
             byte[] key;
@@ -174,7 +226,7 @@ sealed class Receiver : IDisposable {
             invite.Key=key;
             var mac=Mac(key,"compare|"+offer);
             uint n=(uint)(mac[0]<<24 | mac[1]<<16 | mac[2]<<8 | mac[3]);
-            digits=(n%1000000).ToString("D6",System.Globalization.CultureInfo.InvariantCulture);
+            request=new PairRequest(invite.Name,(n%1000000).ToString("D6",System.Globalization.CultureInfo.InvariantCulture));
         }
         Reply("WAIT|"+B64(Mac(invite.Key,"wait|"+offer)),src);
     }
@@ -183,11 +235,15 @@ sealed class Receiver : IDisposable {
         lock(this) {
             Device old;
             if (!devices.TryGetValue(id,out old)) return;
-            devices.Remove(id);
-            try { Save(); } catch { devices[id]=old; throw; }
-            challenges.Remove(id);
-            RemoveSession(id);
+            Save(null,old);
+            RemoveDevice(id);
         }
+    }
+    void RemoveDevice(string id){
+        devices.Remove(id);
+        levels.Remove(id);
+        challenges.Remove(id);
+        RemoveSession(id);
     }
     void RemoveSession(string id) {
         AudioSession session;
@@ -222,12 +278,15 @@ sealed class Receiver : IDisposable {
         if(f[0]=="NEAR" || f[0]=="JOIN" || f[0]=="OPEN") { Pairing(f,src); return; }
         if(f.Length!=6 || (f[0]!="H" && f[0]!="F")) return;
         Device d;
-        if(!devices.TryGetValue(f[1],out d)) return;
+        if(!devices.TryGetValue(f[1],out d)){
+            int modeIndex=f[0]=="H"?3:4;
+            if(!approved || invite==null || f[1]!=invite.Id || f[modeIndex]!="pair" || clock.ElapsedMilliseconds>=expires)return;
+            d=invite;
+        }
         string body=String.Join("|",f,0,5);
         if(!Matches(Mac(d.Key,body),Convert.FromBase64String(f[5]),0,32)) return;
         if(f[0]=="H") {
             if(Convert.FromBase64String(f[2]).Length!=16 || (f[3]!="pair" && f[3]!="play")) return;
-            if(f[3]=="play" && d==invite) return;
             string prefix=body.Substring(2)+"|";
             Challenge c;
             if(!challenges.TryGetValue(d.Id,out c) || c.Until<clock.ElapsedMilliseconds || !c.Text.StartsWith(prefix,StringComparison.Ordinal)) {
@@ -246,6 +305,7 @@ sealed class Receiver : IDisposable {
             if(f[4]=="play" && (!sessions.TryGetValue(d.Id,out current) || current.Transcript!=pending.Text))return;
             Reply("OK|"+B64(Mac(d.Key,"OK|"+pending.Text)),src);return;
         }
+        if(d==invite && !CommitPairing())return;
         if(f[4]=="play") {
             if(sending)return;
             AudioSession existing;
@@ -308,6 +368,7 @@ sealed class Receiver : IDisposable {
                 lock(this) {
                     if(closed)return;
                     if(udp!=reading)continue;
+                    if(invite!=null && clock.ElapsedMilliseconds>=expires)ClearRequest();
                     PumpSessions();
                     udp.Client.ReceiveTimeout=sessions.Count==0?500:10;
                     if(!sending)Status=sessions.Count==0?"Ожидание телефона":"Трансляция · источников: "+sessions.Count;

@@ -1,12 +1,14 @@
-import base64,hmac,os,socket,struct,subprocess,time,tempfile,pathlib
+import base64,hmac,os,socket,struct,subprocess,time,tempfile,pathlib,sys
 from cryptography.hazmat.primitives.ciphers import Cipher,algorithms,modes
 dest=('127.0.0.1',43789)
 root=pathlib.Path(__file__).resolve().parents[1]
 work=root/'build'/'connection-tests';work.mkdir(parents=True,exist_ok=True)
 harness=work/'Harness.exe'
-source=(root/'windows'/'SecureReceiver.cs').read_text(encoding='utf-8').replace('const int Port = 43781','const int Port = 43789')
-(work/'SecureReceiver.cs').write_text(source,encoding='utf-8')
-subprocess.run([str(pathlib.Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),'/nologo','/codepage:65001','/r:System.Security.dll','/out:'+str(harness),str(root/'tests'/'ReceiverHarness.cs'),str(work/'SecureReceiver.cs'),str(root/'windows'/'AudioSession.cs'),str(root/'windows'/'Diagnostics.cs'),str(root/'windows'/'Receiver.cs')],check=True)
+source=(root/'windows'/'SecureReceiver.cs').read_text(encoding='utf-8')
+# The harness uses its own port and should never accept LAN clients.
+assert 'IPAddress.Any,port' in source
+(work/'SecureReceiver.cs').write_text(source.replace('IPAddress.Any,port','IPAddress.Loopback,port'),encoding='utf-8')
+subprocess.run([str(pathlib.Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),'/nologo','/codepage:65001','/r:System.Security.dll','/out:'+str(harness),str(root/'tests'/'ReceiverHarness.cs'),str(work/'SecureReceiver.cs'),str(root/'windows'/'AudioSession.cs'),str(root/'windows'/'Receiver.cs')],check=True)
 temporary=tempfile.TemporaryDirectory();store=pathlib.Path(temporary.name)/'devices.dat'
 def start():
  global p
@@ -46,7 +48,7 @@ def silent():
 from cryptography.hazmat.primitives.asymmetric import rsa,padding
 from cryptography.hazmat.primitives import hashes
 import hashlib
-def pair(name):
+def pair(name,approve=True):
  global key,link
  s.settimeout(3)
  nonce=b(os.urandom(16));s.sendto(('NEAR|'+nonce).encode(),dest)
@@ -61,15 +63,57 @@ def pair(name):
  assert s.recv(512).decode()=='WAIT|'+b(mac(key,'wait|'+offer))
  digits='%06d'%(int.from_bytes(mac(key,'compare|'+offer)[:4],'big')%1000000)
  assert cmd('digits')==digits
- cmd('allow '+digits);connect('pair')
+ if approve:
+  cmd('allow '+digits);connect('pair')
  return key,link
 def packet(i,enc,auth):
  seq=struct.pack('>I',i);h=b'AD2P'+bytes(8)+seq
  payload=Cipher(algorithms.AES(enc),modes.CTR(seq+bytes(12))).encryptor().update(bytes(960))
  return h+payload+mac(auth,h+payload)[:16]
 
+def check_replacement():
+ global key,link
+ first=pair('Same');second=pair('Same')
+ assert cmd('count')=='2'
+ # Approval without a completed handshake must not change the stored keys.
+ pending=pair('Same',False);assert cmd('choices')=='2'
+ assert cmd('replace '+first[1])=='True' and cmd('has '+pending[1])=='False'
+ end();start()
+ assert cmd('count')=='2' and cmd('has '+first[1])=='True'
+ assert cmd('level '+first[1]+' 42')=='42'
+ third=pair('Same',False)
+ assert cmd('replace '+first[1])=='True'
+ s.settimeout(.18)
+ s.sendto(signed('|'.join(['H',link,b(os.urandom(16)),'play',b(b'Phone')])),dest);silent()
+ s.sendto(signed('|'.join(['F',link,b(os.urandom(16)),b(os.urandom(16)),'pair'])),dest);silent()
+ assert cmd('has '+first[1])=='True'
+ s.settimeout(3)
+ proof=connect('pair')
+ assert cmd('has '+first[1])=='False' and cmd('has '+second[1])=='True' and cmd('has '+link)=='True'
+ assert cmd('count')=='2' and cmd('level '+link)=='42'
+ f=proof.split('|');finish=signed('|'.join(['F',link,f[1],f[4],'pair']))
+ s.sendto(finish,dest);assert s.recv(512)==('OK|'+b(mac(key,'OK|'+proof))).encode()
+ assert cmd('count')=='2' and cmd('level '+link)=='42'
+ print('PASS: selected replacement, interruption, volume transfer and repeated finish')
+ # A session starting after confirmation must protect the existing key too.
+ fourth=pair('Same',False)
+ assert cmd('replace '+third[1])=='True'
+ key,link=third;connect('play')
+ key,link=fourth;s.settimeout(.3)
+ try:connect('pair')
+ except TimeoutError:pass
+ else:raise AssertionError('replaced an active session')
+ assert cmd('has '+third[1])=='True' and cmd('has '+fourth[1])=='False'
+ pair('Same',False);assert cmd('choices')=='1'
+ assert cmd('replace '+third[1])=='False'
+ assert cmd('count')=='2'
+ print('PASS: active keys protected before and after confirmation')
+
 start()
 try:
+ check_replacement()
+ if '--pairing-only' in sys.argv:sys.exit(0)
+ end();store=pathlib.Path(temporary.name)/'streaming.dat';start()
  first=pair('Test A');second=pair('Test B')
  end();start();assert cmd('count')=='2'
  sessions=[]

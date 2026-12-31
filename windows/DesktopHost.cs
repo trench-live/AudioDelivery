@@ -11,13 +11,14 @@ sealed class DesktopHost : IDisposable {
     readonly Receiver receiver;
     readonly NotifyIcon tray;
     readonly Bonjour.Publisher publisher;
-    readonly EventWaitHandle reopen;
+    readonly RegisteredWaitHandle reopen;
     volatile bool disposed;
     bool exiting;
     string request;
     readonly System.Windows.Forms.Timer notices=new System.Windows.Forms.Timer {Interval=1500};
     public DesktopHost(Form window,Receiver receiver,EventWaitHandle reopen){
-        this.window=window;this.receiver=receiver;this.reopen=reopen;
+        this.window=window;this.receiver=receiver;
+        this.reopen=ThreadPool.RegisterWaitForSingleObject(reopen,Reopen,null,Timeout.Infinite,false);
         publisher=new Bonjour.Publisher(receiver.PcId);
         var menu=new ContextMenuStrip {Renderer=new MenuStyle(),ShowImageMargin=false,Font=new Font("Segoe UI",10),ForeColor=UI.Ink};
         menu.Items.Add("Открыть AudioDelivery",null,(s,e)=>Open());
@@ -38,14 +39,22 @@ sealed class DesktopHost : IDisposable {
         window.Shown+=(s,e)=>{
             publisher.Refresh(receiver.Discoverable);
             if(Array.IndexOf(Environment.GetCommandLineArgs(),"--background")>=0)window.Hide();
-            new Thread(()=>{
-                while(!disposed){if(!reopen.WaitOne(1000))continue;if(disposed)return;
-                    try{window.BeginInvoke(new Action(Open));}catch(InvalidOperationException){return;}}
-            }){IsBackground=true}.Start();
         };
     }
-    void PowerChanged(object sender,PowerModeChangedEventArgs e){if(e.Mode==PowerModes.Resume)receiver.Resume();}
-    public void Open(){window.Show();window.WindowState=FormWindowState.Normal;window.Activate();}
+    void Reopen(object state,bool timeout){
+        if(disposed || !window.IsHandleCreated)return;
+        try{window.BeginInvoke(new Action(Open));}
+        catch(InvalidOperationException){
+            // The window can lose its handle between the check and BeginInvoke.
+            if(!disposed && window.IsHandleCreated && !window.Disposing && !window.IsDisposed)throw;
+        }
+    }
+    void PowerChanged(object sender,PowerModeChangedEventArgs e){if(!disposed && e.Mode==PowerModes.Resume)receiver.Resume();}
+    public void Open(){
+        if(disposed || exiting || window.IsDisposed || window.Disposing)return;
+        foreach(var owned in window.OwnedForms)if(UI.Available(owned) && owned.Modal){owned.Activate();return;}
+        window.Show();window.WindowState=FormWindowState.Normal;window.Activate();
+    }
     public static bool AutoStart {
         get{using(var key=Registry.CurrentUser.OpenSubKey(RunKey))return key!=null && key.GetValue("AudioDelivery")!=null;}
         set{using(var key=Registry.CurrentUser.CreateSubKey(RunKey)){
@@ -59,9 +68,22 @@ sealed class DesktopHost : IDisposable {
             var help=UI.Text("Запуск в трее",10);help.SetBounds(24,116,372,26);
             var done=new UiButton {Text="Готово",Primary=true,DialogResult=DialogResult.OK};done.SetBounds(280,172,116,38);
             dialog.Controls.Add(start);dialog.Controls.Add(help);dialog.Controls.Add(done);dialog.AcceptButton=done;
-            if(dialog.ShowDialog(owner)==DialogResult.OK)try{AutoStart=start.Checked;}catch(Exception e){UI.Error(owner,e.Message);}
+            if(dialog.ShowDialog(owner)==DialogResult.OK && UI.Available(owner))
+                try{AutoStart=start.Checked;}catch(Exception e){UI.Error(owner,e.Message);}
         }
     }
 
-    public void Dispose(){disposed=true;notices.Dispose();publisher.Dispose();SystemEvents.PowerModeChanged-=PowerChanged;tray.Visible=false;tray.ContextMenuStrip.Dispose();tray.Dispose();}
+    public void Dispose(){
+        if(disposed)return;
+        disposed=true;
+        reopen.Unregister(null);
+        notices.Dispose();
+        publisher.Dispose();
+        SystemEvents.PowerModeChanged-=PowerChanged;
+        var menu=tray.ContextMenuStrip;
+        tray.Visible=false;
+        tray.ContextMenuStrip=null;
+        tray.Dispose();
+        menu.Dispose();
+    }
 }

@@ -10,7 +10,15 @@ sealed class DiagnosticsView : Panel {
         AddSection("Звуковой поток",summary,0,124);
         AddSection("Последние события",log,176,258);
         var save=new UiButton {Text="Сохранить журнал",Primary=true};save.SetBounds(24,480,200,38);Controls.Add(save);
-        save.Click+=(s,e)=>{using(var dialog=new SaveFileDialog {Filter="Текстовый журнал|*.txt",FileName="AudioDelivery-PC-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".txt"})if(dialog.ShowDialog(FindForm())==DialogResult.OK)try{System.IO.File.WriteAllText(dialog.FileName,"AudioDelivery 2.9.5 · Windows\r\n"+snapshot()+"\r\n\r\n"+Diagnostics.Read());}catch(Exception ex){UI.Error(FindForm(),ex.Message);}};
+        save.Click+=(s,e)=>{
+            var owner=FindForm();
+            using(var dialog=new SaveFileDialog {Filter="Текстовый журнал|*.txt",FileName="AudioDelivery-PC-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".txt"}){
+                if(dialog.ShowDialog(owner)!=DialogResult.OK || !UI.Available(owner))return;
+                try{System.IO.File.WriteAllText(dialog.FileName,"AudioDelivery "+Diagnostics.Version+" · Windows\r\n"+snapshot()+"\r\n\r\n"+Diagnostics.Read());}
+                catch(System.IO.IOException ex){UI.Error(owner,ex.Message);}
+                catch(UnauthorizedAccessException ex){UI.Error(owner,ex.Message);}
+            }
+        };
     }
     void AddSection(string title,Label body,int y,int height){
         var heading=UI.Text(title,13,true);

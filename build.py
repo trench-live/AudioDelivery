@@ -17,10 +17,7 @@ targets.add_argument("--android-only", action="store_true")
 args = parser.parse_args()
 os.chdir(root)
 build = root / "build"
-dist = root / "dist" / "v2.9.5"
-classes = build / "v2.9.6-classes"
-for directory in (build, dist):
-    directory.mkdir(parents=True, exist_ok=True)
+build.mkdir(exist_ok=True)
 
 sdk = Path(os.getenv("ANDROID_HOME", r"C:\Program Files (x86)\Android\android-sdk"))
 bt = sdk / "build-tools" / "32.0.0"
@@ -29,6 +26,8 @@ def run(*args):
     subprocess.run(list(map(str, args)), check=True)
 
 if not args.android_only:
+    dist = root / "dist" / "v2.9.6"
+    dist.mkdir(parents=True, exist_ok=True)
     package = build / "naudio.nupkg"
     if not package.exists():
         urllib.request.urlretrieve("https://api.nuget.org/v3-flatcontainer/naudio/1.10.0/naudio.1.10.0.nupkg", package)
@@ -47,7 +46,8 @@ if not args.android_only:
         *Path("windows").resolve().glob("*.cs"))
 if args.windows_only:
     raise SystemExit(0)
-dist = root / "dist" / "v2.9.6"
+dist = root / "dist" / "v2.9.7"
+classes = build / "v2.9.7-classes"
 for directory in (dist, classes):
     directory.mkdir(parents=True, exist_ok=True)
 jdk = Path(shutil.which("javac")).resolve().parent

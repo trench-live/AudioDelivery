@@ -4,6 +4,7 @@ import android.app.*;
 import android.content.*;
 import android.os.SystemClock;
 import android.widget.*;
+import java.util.ArrayList;
 import java.util.List;
 
 /** Controls for incoming devices. Rebuild the rows only when a source or its state changes. */
@@ -13,6 +14,8 @@ final class ReceiverPanel extends LinearLayout {
     private final Switch enabled;
     private final LinearLayout details;
     private String previous="";
+    private AlertDialog choice;
+    private ReceiveService.Request shown;
     private long nextUpdate;
     private int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
 
@@ -35,23 +38,19 @@ final class ReceiverPanel extends LinearLayout {
         nextUpdate=now+800;
 
         List<String> ids=stored.ids();
-        String request=service==null?"":service.requestId;
-        StringBuilder state=new StringBuilder(service==null?"Приём выключен":service.status).append(request);
+        ReceiveService.Request request=service==null?null:service.request;
+        if(request!=shown){
+            if(choice!=null){choice.dismiss();choice=null;}
+            shown=request;previous="";
+        }
+        StringBuilder state=new StringBuilder(service==null?"Приём выключен":service.status);
         boolean muted=service!=null && !service.sessions.isEmpty() && service.mediaMuted();
         for(String id:ids)state.append(id).append(playback(service,id,now,muted));
         String value=state.toString();
         if(previous.equals(value))return;
         previous=value;details.removeAllViews();
-        if(!request.isEmpty()){
-            label("Сверьте код · "+service.requestText);
-            LinearLayout actions=new LinearLayout(owner);details.addView(actions);
-            for(boolean allow:new boolean[]{true,false}){
-                Button b=new Button(owner);b.setText(allow?"Подключить":"Отклонить");b.setAllCaps(false);
-                actions.addView(b,new LinearLayout.LayoutParams(0,-2,1));
-                b.setOnClickListener(v->service.decide(request,allow));
-            }
-        }
-        if(service!=null && ids.isEmpty())label("На другом телефоне нажмите «Добавить устройство».");
+        if(request!=null)showRequest(service,request,ids);
+        else if(service!=null && ids.isEmpty())label("На другом телефоне нажмите «Добавить устройство».");
         for(String id:ids){
             String name=stored.label(id,ids);
             label(name+" · "+playback(service,id,now,muted));
@@ -70,6 +69,54 @@ final class ReceiverPanel extends LinearLayout {
                     if(live!=null)live.forget(id);else try{stored.forget(id);}catch(Exception e){Toast.makeText(owner,"Не удалось забыть источник",Toast.LENGTH_LONG).show();}
                 }).setNegativeButton("Отмена",null).show());
         }
+    }
+    private Button action(String title,Runnable run){
+        Button button=new Button(owner);button.setText(title);button.setAllCaps(false);
+        button.setOnClickListener(v->run.run());
+        return button;
+    }
+    private void showRequest(ReceiveService service,ReceiveService.Request request,List<String> ids){
+        Runnable cancel=()->service.decide(request,false,null);
+        if(request.approved){
+            label(request.name+" · Ждём подтверждения…");
+            details.addView(action("Отмена",cancel),-1,-2);
+            return;
+        }
+        label("Сверьте код · "+request.name+" · "+request.digits.substring(0,3)+" "+request.digits.substring(3));
+        List<String> candidates=new ArrayList<>();
+        for(String id:ids)if(!service.sessions.containsKey(id) && request.name.equals(stored.info(id).optString("name")))
+            candidates.add(id);
+        Runnable add=()->service.decide(request,true,null);
+        LinearLayout row=new LinearLayout(owner);
+        if(candidates.isEmpty()){
+            row.addView(action("Подключить",add),new LinearLayout.LayoutParams(0,-2,1));
+        }else{
+            details.addView(action("Добавить отдельно",add),-1,-2);
+            row.addView(action("Заменить…",()->chooseSource(service,request,ids,candidates)),
+                new LinearLayout.LayoutParams(0,-2,1));
+        }
+        row.addView(action("Отклонить",cancel),new LinearLayout.LayoutParams(0,-2,1));
+        details.addView(row);
+    }
+    private void chooseSource(ReceiveService service,ReceiveService.Request request,List<String> ids,List<String> candidates){
+        if(service.request!=request)return;
+        String[] names=new String[candidates.size()];
+        for(int i=0;i<names.length;i++){
+            String id=candidates.get(i);
+            names[i]=stored.label(id,ids)+" · "+service.level(id)+"%";
+        }
+        AlertDialog.Builder builder=new AlertDialog.Builder(owner).setTitle("Какую связь заменить?")
+            .setNegativeButton("Отмена",null);
+        if(names.length==1){
+            builder.setMessage(names[0]+"\nГромкость сохранится. Старая связь перестанет работать.");
+        }else{
+            builder.setSingleChoiceItems(names,-1,(d,w)->((AlertDialog)d).getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true));
+        }
+        choice=builder.setPositiveButton("Заменить",(d,w)->{
+            int index=names.length==1?0:((AlertDialog)d).getListView().getCheckedItemPosition();
+            if(index>=0)service.decide(request,true,candidates.get(index));
+        }).show();
+        if(names.length>1)choice.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
     }
     private static String playback(ReceiveService service,String id,long now,boolean muted){
         if(service==null)return "Приём выключен";

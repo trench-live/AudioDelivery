@@ -322,7 +322,7 @@ public class Main extends Activity {
                 new Thread(()->{try(java.io.OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
                     if(out==null)throw new java.io.IOException();
                     ReceiveService receiver=ReceiveService.current;
-                    out.write(("AudioDelivery 2.9.6 · Android\n"+(receiver==null?Stream.diagnostic():receiver.diagnostic())+"\n\n"+Events.read(this)).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.write(("AudioDelivery 2.9.7 · Android\n"+(receiver==null?Stream.diagnostic():receiver.diagnostic())+"\n\n"+Events.read(this)).getBytes(java.nio.charset.StandardCharsets.UTF_8));
                     runOnUiThread(()->Toast.makeText(this,"Журнал сохранён",Toast.LENGTH_SHORT).show());
                 }catch(Exception e){runOnUiThread(()->Toast.makeText(this,"Не удалось сохранить журнал",Toast.LENGTH_LONG).show());}},"Export log").start();
             }return;

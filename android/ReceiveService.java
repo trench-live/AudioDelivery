@@ -24,7 +24,8 @@ public class ReceiveService extends Service {
     private WifiManager.WifiLock wifiLock;
     private boolean streaming;
     volatile boolean closed;
-    volatile String requestId="",requestText="",status="Включаем приём…";
+    volatile String status="Включаем приём…";
+    volatile Request request;
     Devices sources;
     private String receiverId;
     private Invite invite;
@@ -33,6 +34,16 @@ public class ReceiveService extends Service {
         byte[] raw;
         KeyPair rsa;
         long expires;
+    }
+    // The UI only sees a snapshot. Decisions from a stale dialog cannot apply
+    // to the next invitation or change an already approved replacement.
+    static final class Request {
+        final String id,name,digits,replace;
+        final boolean approved;
+        Request(Invite invite,boolean approved,String replace){
+            id=invite.id;name=invite.name;digits=invite.digits;
+            this.approved=approved;this.replace=replace;
+        }
     }
     private static class Challenge {
         String prefix,nonce,text;
@@ -48,7 +59,8 @@ public class ReceiveService extends Service {
     public IBinder onBind(Intent intent){return null;}
     private Notification notice(){
         Intent stop=new Intent(this,ReceiveService.class).setAction("stop");
-        return QuickAccess.builder(this,requestId.isEmpty()?status:"Сверьте код в AudioDelivery")
+        Request pending=request;
+        return QuickAccess.builder(this,pending==null?status:pending.approved?"Подтверждаем сопряжение…":"Сверьте код в AudioDelivery")
             .setContentIntent(QuickAccess.main(this,Intent.ACTION_MAIN))
             .addAction(new Notification.Action.Builder(null,"Выключить приём",
                 PendingIntent.getService(this,3,stop,PendingIntent.FLAG_IMMUTABLE)).build()).build();
@@ -74,18 +86,41 @@ public class ReceiveService extends Service {
         if(!Stream.active)QuickAccess.idle(this);
         super.onDestroy();
     }
-    void decide(String id,boolean allow){
+    void decide(Request shown,boolean allow,String replace){
         commands.add(()->{
-            if(invite==null || !id.equals(invite.id) || invite.raw==null || now()>=invite.expires)return;
-            try{
-                if(allow){
-                    sources.save(id,id,invite.name,"",invite.raw);
-                    keys.put(id,sources.key(id));
-                    Events.add(this,"Источник подключён: "+invite.name);
-                }
-            }catch(Exception e){Events.add(this,"Не удалось сохранить источник");}
-            clearInvite();
+            if(request!=shown || invite==null || now()>=invite.expires)return;
+            if(!allow){clearInvite();return;}
+            if(shown.approved || !canReplace(replace))return;
+            request=new Request(invite,true,replace);
+            updateNotice();
         });
+    }
+    private boolean canReplace(String id){
+        return id==null || (!sessions.containsKey(id) && sources.prefs.contains("pc."+id)
+            && invite.name.equals(sources.info(id).optString("name")));
+    }
+    private boolean finishPair(){
+        if(closed || now()>=invite.expires)return false;
+        String old=request.replace;
+        if(!canReplace(old)){
+            // The chosen sender may have started playing while the dialog was open.
+            challenges.remove(invite.id);
+            request=new Request(invite,false,null);
+            updateNotice();
+            return false;
+        }
+        try{
+            SecretKey saved=sources.saveSource(invite.id,invite.name,invite.raw,old);
+            keys.put(invite.id,saved);
+            if(old!=null){keys.remove(old);challenges.remove(old);}
+        }catch(Exception e){
+            Events.add(this,"Не удалось сохранить источник");
+            clearInvite();
+            return false;
+        }
+        Events.add(this,(old==null?"Источник подключён: ":"Сопряжение обновлено: ")+invite.name);
+        clearInvite();
+        return true;
     }
     boolean mediaMuted(){
         android.media.AudioManager audio=getSystemService(android.media.AudioManager.class);
@@ -106,6 +141,7 @@ public class ReceiveService extends Service {
     }
     int level(String id){return sources.prefs.getInt("volume."+id,100);}
     void volume(String id,int level){
+        if(!sources.prefs.contains("pc."+id))return;
         sources.prefs.edit().putInt("volume."+id,level).apply();
         IncomingAudio audio=sessions.get(id);if(audio!=null)audio.volume=level;
     }
@@ -121,7 +157,12 @@ public class ReceiveService extends Service {
             if(!stream.playbackError.isEmpty())Events.add(this,"Ошибка вывода: "+stream.playbackError);
         }
     }
-    private void clearInvite(){invite=null;requestId="";requestText="";updateNotice();}
+    private void clearInvite(){
+        // Keep a successful challenge for retransmitted F packets if OK was lost.
+        if(!keys.containsKey(invite.id))challenges.remove(invite.id);
+        if(invite.raw!=null)Arrays.fill(invite.raw,(byte)0);
+        invite=null;request=null;updateNotice();
+    }
     private static long now(){return SystemClock.elapsedRealtime();}
     // Called only by the receiver thread. A single lock covers all playing sources.
     private void updateWifi(boolean active){
@@ -177,7 +218,6 @@ public class ReceiveService extends Service {
                 long time=now();
                 if(time>=maintenance){
                     maintenance=time+200;
-                    Runnable command;while((command=commands.poll())!=null)command.run();
                     if(invite!=null && time>=invite.expires)clearInvite();
                     boolean active=false;
                     for(Map.Entry<String,IncomingAudio> entry:sessions.entrySet()){
@@ -188,7 +228,11 @@ public class ReceiveService extends Service {
                     updateWifi(active);
                 }
                 p.setLength(1500);
-                try{udp.receive(p);}catch(SocketTimeoutException timeout){continue;}
+                boolean received=true;
+                try{udp.receive(p);}catch(SocketTimeoutException timeout){received=false;}
+                // In particular, apply a queued cancellation before processing F.
+                Runnable command;while((command=commands.poll())!=null)command.run();
+                if(!received || closed)continue;
                 try{handle(p);}catch(GeneralSecurityException|IllegalArgumentException ignored){}
                 catch(java.io.IOException e){if(closed)break;} // A client's route can vanish as the hotspot restarts.
             }
@@ -230,6 +274,7 @@ public class ReceiveService extends Service {
             return;
         }
         if(len==0 || len>768)return;
+        if(invite!=null && now()>=invite.expires)clearInvite();
         String body=new String(data,0,len,StandardCharsets.US_ASCII);
         String[] f=body.split("\\|",-1);
         if(f.length==2 && f[0].equals("NEAR") && f[1].length()==24){
@@ -258,13 +303,20 @@ public class ReceiveService extends Service {
                 invite.raw=raw;
                 long n=Integer.toUnsignedLong(ByteBuffer.wrap(SecureLink.mac(new SecretKeySpec(raw,"HmacSHA256"),"compare|"+invite.offer)).getInt());
                 invite.digits=String.format(Locale.ROOT,"%06d",n%1000000);
-                requestText=invite.name+" · "+invite.digits.substring(0,3)+" "+invite.digits.substring(3);
-                requestId=invite.id;updateNotice();
+                request=new Request(invite,false,null);updateNotice();
             }
             reply(p,"WAIT|"+signed(new SecretKeySpec(invite.raw,"HmacSHA256"),"wait|"+invite.offer));return;
         }
         if(f.length!=6 || !(f[0].equals("H") || f[0].equals("F")))return;
-        SecretKey key=keys.get(f[1]);if(key==null)return;
+        boolean pending=request!=null && request.id.equals(f[1]);
+        SecretKey key;
+        if(pending){
+            // Approval is temporary and authorizes only the pair handshake.
+            if(!request.approved || !f[f[0].equals("H")?3:4].equals("pair"))return;
+            key=new SecretKeySpec(invite.raw,"HmacSHA256");
+        }else{
+            key=keys.get(f[1]);if(key==null)return;
+        }
         if(!MessageDigest.isEqual(SecureLink.mac(key,body.substring(0,body.lastIndexOf('|'))),SecureLink.decode(f[5])))return;
         Challenge ch=challenges.get(f[1]);
         if(f[0].equals("H")){
@@ -277,6 +329,7 @@ public class ReceiveService extends Service {
             reply(p,"C|"+ch.text+"|"+signed(key,"C|"+ch.text));return;
         }
         if(ch==null || ch.expires<=now() || !ch.nonce.equals(f[3]) || !ch.prefix.startsWith(f[1]+"|"+f[2]+"|"+f[4]+"|"))return;
+        if(pending && !finishPair())return;
         if(f[4].equals("play")){
             if(!ch.finished){
                 IncomingAudio next=new IncomingAudio(key,ch.text,p.getAddress(),level(f[1]));

@@ -26,8 +26,15 @@ static class UI {
             if(icon=="settings"){g.DrawEllipse(p,x-6,y-6,12,12);g.DrawEllipse(p,x-2,y-2,4,4);for(int i=0;i<8;i++){double a=i*Math.PI/4;g.DrawLine(p,x+(float)Math.Cos(a)*6,y+(float)Math.Sin(a)*6,x+(float)Math.Cos(a)*9,y+(float)Math.Sin(a)*9);}}
         }
     }
-    public static void Error(IWin32Window owner,string message){using(var d=new Dialog("Не получилось",message,false))d.ShowDialog(owner);}
-    public static bool Confirm(IWin32Window owner,string message){using(var d=new Dialog("Удалить устройство?",message,true))return d.ShowDialog(owner)==DialogResult.OK;}
+    public static bool Available(Form owner){return owner!=null && !owner.IsDisposed && !owner.Disposing && owner.Visible;}
+    public static void Error(Form owner,string message){
+        if(owner!=null && !Available(owner))return;
+        using(var d=new Dialog("Не получилось",message,false))d.ShowDialog(owner);
+    }
+    public static bool Confirm(Form owner,string message){
+        using(var d=new Dialog("Удалить устройство?",message,true))
+            return Available(owner) && d.ShowDialog(owner)==DialogResult.OK && Available(owner);
+    }
 }
 class UiButton : Button {
     public bool Primary;public string Glyph;
@@ -58,13 +65,20 @@ class UiWindow : Form {
         var close=new UiButton {Glyph="close",AccessibleName="Закрыть",TabStop=true};close.SetBounds(width-48,12,30,28);close.Click+=(s,e)=>Close();Controls.Add(close);
         KeyPreview=true;
     }
+    protected override bool ProcessDialogKey(Keys key){
+        if(key==Keys.Escape && Modal){DialogResult=DialogResult.Cancel;return true;}
+        return base.ProcessDialogKey(key);
+    }
     protected override void OnPaint(PaintEventArgs e){base.OnPaint(e);using(var p=new Pen(UI.Soft))e.Graphics.DrawRectangle(p,0,0,Width-1,Height-1);}
 }
 sealed class Dialog : UiWindow {
     public Dialog(string title,string message,bool confirm):base(title,420,220){
         var text=UI.Text(message,11);text.SetBounds(24,64,372,90);Controls.Add(text);
         var ok=new UiButton {Text=confirm?"Удалить":"Понятно",Primary=true,DialogResult=DialogResult.OK};ok.SetBounds(272,166,124,36);Controls.Add(ok);AcceptButton=ok;
-        var cancel=new UiButton {Text="Отмена",DialogResult=DialogResult.Cancel};cancel.SetBounds(138,166,124,36);if(confirm)Controls.Add(cancel);CancelButton=cancel;
+        if(confirm){
+            var cancel=new UiButton {Text="Отмена",DialogResult=DialogResult.Cancel};
+            cancel.SetBounds(138,166,124,36);Controls.Add(cancel);CancelButton=cancel;
+        }
     }
 }
 sealed class UiSwitch : CheckBox {
@@ -129,17 +143,60 @@ sealed class ScrollArea : Panel {
     protected override void OnPaint(PaintEventArgs e){base.OnPaint(e);if(Limit==0)return;int h=Math.Max(24,Height*Height/Content.Height),y=offset*(Height-h)/Limit;e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;UI.Fill(e.Graphics,new Rectangle(Width-7,y,5,h),Color.FromArgb(184,200,187),2);}
 }
 sealed class UiSelect : UiButton {
-    public readonly List<object> Items=new List<object>();object selected;
+    // Closed is raised *inside* ToolStripDropDown's close sequence. WinForms
+    // still uses the popup afterwards. Its owner alone disposes it.
+    readonly ToolStripDropDown popup=new ToolStripDropDown {Padding=Padding.Empty,AutoClose=true,DropShadowEnabled=true};
+    object[] choices=new object[0];
     public event EventHandler SelectedIndexChanged;
-    public object SelectedItem{get{return selected;}set{if(selected==value)return;selected=value;Text=selected==null?"Выбрать приёмник":selected.ToString();Invalidate();if(SelectedIndexChanged!=null)SelectedIndexChanged(this,EventArgs.Empty);}}
+    public object SelectedItem{get;private set;}
     public UiSelect(){Text="Выбрать приёмник";AccessibleRole=AccessibleRole.ComboBox;}
     protected override void OnPaint(PaintEventArgs e){base.OnPaint(e);UI.Glyph(e.Graphics,"chevron",new Rectangle(Width-28,0,22,Height),Enabled?UI.Ink:UI.Muted);}
-    protected override void OnClick(EventArgs e){base.OnClick(e);if(Items.Count==0)return;
-        var area=new ScrollArea {Size=new Size(Width,Math.Min(240,Items.Count*42+8)),BackColor=UI.Paper,Padding=new Padding(4)};
-        var host=new ToolStripControlHost(area){Margin=Padding.Empty,Padding=Padding.Empty,AutoSize=false,Size=area.Size};
-        var popup=new ToolStripDropDown {Padding=Padding.Empty,AutoClose=true,DropShadowEnabled=true};popup.Items.Add(host);
-        foreach(var item in Items){var choice=item;var button=new UiButton {Text=item.ToString(),Size=new Size(Width-20,38),Margin=new Padding(4,4,0,0),Primary=Equals(item,selected)};area.Content.Controls.Add(button);button.Click+=(s,a)=>{SelectedItem=choice;popup.Close();};}
-        popup.Closed+=(s,a)=>popup.Dispose();popup.Show(this,new Point(0,Height+4));
+    public void SetItems(IEnumerable<object> items,object current){
+        Dismiss();
+        choices=new List<object>(items).ToArray();
+        Choose(current);
+    }
+    void Choose(object value){
+        if(IsDisposed || Disposing || SelectedItem==value)return;
+        SelectedItem=value;
+        Text=value==null?"Выбрать приёмник":value.ToString();
+        var changed=SelectedIndexChanged;
+        if(changed!=null)changed(this,EventArgs.Empty);
+    }
+    void Dismiss(){
+        if(popup!=null && !popup.IsDisposed && popup.Visible)popup.Close();
+    }
+    protected override void OnEnabledChanged(EventArgs e){if(!Enabled)Dismiss();base.OnEnabledChanged(e);}
+    protected override void OnVisibleChanged(EventArgs e){if(!Visible)Dismiss();base.OnVisibleChanged(e);}
+    protected override void OnHandleDestroyed(EventArgs e){Dismiss();base.OnHandleDestroyed(e);}
+    protected override void Dispose(bool disposing){
+        if(disposing && !popup.IsDisposed){Dismiss();popup.Dispose();}
+        base.Dispose(disposing);
+    }
+    protected override void OnClick(EventArgs e){
+        base.OnClick(e);
+        if(IsDisposed || Disposing || !Visible || !Enabled || choices.Length==0)return;
+        if(popup.Visible){Dismiss();return;}
+        PrepareMenu().Show(this,new Point(0,Height+4));
+    }
+    internal ToolStripDropDown PrepareMenu(){
+        // Only rebuild between openings. A selection handler may immediately
+        // replace the list or close a parent dialog.
+        if(popup.Items.Count!=0)popup.Items[0].Dispose();
+        var snapshot=choices;
+        var area=new ScrollArea {Size=new Size(Width,Math.Min(240,snapshot.Length*42+8)),BackColor=UI.Paper,Padding=new Padding(4)};
+        popup.Items.Add(new ToolStripControlHost(area){Margin=Padding.Empty,Padding=Padding.Empty,AutoSize=false,Size=area.Size});
+        foreach(var item in snapshot){
+            var choice=item;
+            var button=new UiButton {Text=item.ToString(),Size=new Size(Width-20,38),Margin=new Padding(4,4,0,0),Primary=Equals(item,SelectedItem)};
+            area.Content.Controls.Add(button);
+            button.Click+=(s,a)=>{
+                if(button.IsDisposed || snapshot!=choices)return;
+                Dismiss();
+                if(snapshot==choices && Enabled)Choose(choice);
+            };
+        }
+        return popup;
     }
 }
 sealed class MenuStyle : ToolStripProfessionalRenderer {
