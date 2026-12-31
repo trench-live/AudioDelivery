@@ -112,7 +112,9 @@ static class Bonjour {
         }
         [DllImport("dnsapi.dll",ExactSpelling=true,CharSet=CharSet.Unicode)]
         static extern IntPtr DnsServiceConstructInstance(string name,string host,ref uint ipv4,IntPtr ipv6,
-            ushort port,ushort priority,ushort weight,uint count,IntPtr keys,IntPtr values);
+            ushort port,ushort priority,ushort weight,uint count,
+            [MarshalAs(UnmanagedType.LPArray,ArraySubType=UnmanagedType.LPWStr,SizeParamIndex=7)] string[] keys,
+            [MarshalAs(UnmanagedType.LPArray,ArraySubType=UnmanagedType.LPWStr,SizeParamIndex=7)] string[] values);
         [DllImport("dnsapi.dll")] static extern void DnsServiceFreeInstance(IntPtr service);
         [DllImport("dnsapi.dll")] static extern uint DnsServiceRegister(ref Request request,IntPtr cancel);
         [DllImport("dnsapi.dll")] static extern uint DnsServiceDeRegister(ref Request request,IntPtr cancel);
@@ -125,8 +127,10 @@ static class Bonjour {
         internal void Start(string id){
             try{
                 uint address=Lan.Number(Lane.Local);
+                // WinDNS can emit a zero-length TXT record if no properties are
+                // provided. Apple's resolver can reject the entire response.
                 var instance=DnsServiceConstructInstance(Instance(id),Dns.GetHostName()+".local",ref address,
-                    IntPtr.Zero,Receiver.Port,0,0,0,IntPtr.Zero,IntPtr.Zero);
+                    IntPtr.Zero,Receiver.Port,0,0,1,new[]{"v"},new[]{"1"});
                 if(instance==IntPtr.Zero){Failed=true;return;}
                 handle=GCHandle.Alloc(this);
                 request=new Request {Version=1,InterfaceIndex=Lane.Index,Instance=instance,
