@@ -4,6 +4,8 @@ on:
     branches: [codex/ios]
     paths:
       - 'ios/AudioDelivery/**'
+      - 'ios/verify.sh'
+      - 'tests/*Test.swift'
       - 'assets/app.png'
       - '.github/workflows/ios.yml'
 
@@ -18,7 +20,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Compile for iPhone and package for AltStore
+      - name: Check pairing, packet recovery and mixing
+        run: bash ios/verify.sh
+      - name: Compile for iPhone and package for SideInstaller
         shell: bash
         run: |
           set -euo pipefail
@@ -27,7 +31,7 @@ jobs:
           app=Payload/AudioDelivery.app
           mkdir -p "$app"
           cp ios/AudioDelivery/Info.plist "$app/"
-          plutil -replace CFBundleVersion -string "$GITHUB_RUN_NUMBER" "$app/Info.plist"
+          plutil -replace CFBundleVersion -string "$((GITHUB_RUN_NUMBER + 3))" "$app/Info.plist"
           plutil -lint "$app/Info.plist"
           cp assets/app.png "$app/Brand.png"
           sips -z 120 120 assets/app.png --out "$app/AppIcon60x60@2x.png"
@@ -35,10 +39,9 @@ jobs:
           xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library \
             -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios27.0 \
             -O -whole-module-optimization -module-name AudioDelivery \
-            ios/AudioDelivery/AudioDeliveryApp.swift ios/AudioDelivery/ScreenAudio.swift \
-            ios/AudioDelivery/DeliveryClient.swift -o "$app/AudioDelivery"
+            ios/AudioDelivery/*.swift -o "$app/AudioDelivery"
           xcrun lipo -verify_arch arm64 "$app/AudioDelivery"
-          # AltServer replaces the ad hoc signature with the user's own signature.
+          # SideInstaller replaces the ad hoc signature with the user's own signature.
           codesign --force --sign - --timestamp=none "$app"
           codesign --verify --strict "$app"
           zip -qrX AudioDelivery.ipa Payload

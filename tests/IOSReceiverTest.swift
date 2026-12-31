@@ -1,0 +1,199 @@
+import Foundation
+import CryptoKit
+
+// macOS command-line test: no sockets, user preferences, Keychain entries or Apple account.
+private final class MemoryStorage: ReceiverStorage {
+    var directory: Data?
+    var levels: [String: Int] = [:]
+    func loadDirectory() throws -> Data? { directory }
+    func saveDirectory(_ data: Data) throws { directory = data }
+    func volume(_ id: String) -> Int { levels[id] ?? 100 }
+    func setVolume(_ id: String, _ value: Int?) { levels[id] = value }
+}
+
+private func signed(_ data: Data, _ key: SymmetricKey) -> Data {
+    data + Data(HMAC<SHA256>.authenticationCode(for: data, using: key).prefix(16))
+}
+
+private func audio(_ number: Int, _ key: SymmetricKey) -> Data {
+    var packet = Data("AD2P".utf8)
+    packet.appendBigEndian(UInt64(number * 5))
+    packet.appendBigEndian(UInt32(number))
+    packet.append(Data(count: 960))
+    return signed(packet, key)
+}
+
+private func parity(base: Int, stride: Int, key: SymmetricKey) -> Data {
+    var packet = Data((stride == 4 ? "ADF2" : "ADF1").utf8)
+    packet.appendBigEndian(UInt32(base))
+    packet.append(Data(count: 992))
+    for row in 0..<3 {
+        let frame = audio(base + row * stride, key)
+        for i in frame.indices { packet[i + 8] ^= frame[i] }
+    }
+    return signed(packet, key)
+}
+
+private func testStream() {
+    let root = SymmetricKey(data: Data((0..<32).map { UInt8($0) }))
+    let key = SymmetricKey(data: mac(root, "mac|test"))
+    let stream = ReceivedStream(host: "192.0.2.1", key: root, transcript: "test", now: 0)
+    var frames: [Int: Data] = [:]
+    var replies: [Data] = []
+    @discardableResult
+    func send(_ packet: Data) -> Bool {
+        replies.removeAll()
+        return stream.accept(packet, now: 1, reply: { replies.append($0) }, deliver: { n, pcm in
+            precondition(frames[n] == nil && pcm.count == 960)
+            frames[n] = pcm
+        })
+    }
+
+    let probe = signed(Data([80, 0, 0, 0, 0]), key)
+    precondition(send(probe))
+    for type in [UInt8(81), 83, 82] {
+        precondition(replies.contains(signed(Data([type, 0, 0, 0, 0]), key)))
+    }
+    precondition(!send(probe))
+    var damaged = audio(0, key)
+    damaged[123] ^= 1
+    precondition(!send(damaged) && frames.isEmpty)
+    precondition(send(audio(0, key)))
+    precondition(replies == [signed(Data([75, 0, 0, 0, 0]), key)])
+    precondition(!send(audio(0, key)))
+    send(audio(2, key))
+    send(parity(base: 0, stride: 1, key: key))
+    precondition(!send(audio(1, key)))
+    // Independent AES-CTR reference vector from Python cryptography, sequence 1.
+    let expected = Data([62,223,94,155,225,175,225,156,202,50,192,4,171,208,70,28,
+                         25,164,199,181,168,42,90,43,150,223,227,79,233,18,88,138])
+    guard let recovered = frames[1] else { fatalError("Missing ADF1 repair") }
+    precondition(Data(recovered.prefix(16)) + Data(recovered.suffix(16)) == expected)
+
+    // Interleaved parity arrives first. Its third original later fills the gap.
+    send(parity(base: 12, stride: 4, key: key))
+    send(audio(12, key))
+    precondition(replies.contains(signed(Data([78, 0, 0, 0, 3, 0, 0, 1, 255]), key)))
+    send(audio(20, key))
+    precondition(frames[16] != nil)
+    send(audio(150, key))
+    precondition(!send(audio(19, key)))
+    precondition(send(audio(149, key)))
+    print("PASS: authenticated audio, probes, ACK, replay window, CTR vector, ADF1/ADF2 and NACK")
+}
+
+private struct TestSender {
+    let host: String
+    let secret = randomKey(.bits256)
+    var key: SymmetricKey { SymmetricKey(data: secret) }
+    var label: String { Data("Phone".utf8).base64EncodedString() }
+
+    func request(_ receiver: ReceiverProtocol, _ text: String) -> String? {
+        var response: String?
+        receiver.handle(Data(text.utf8), host: host, now: 1) { response = String(data: $0, encoding: .ascii) }
+        return response
+    }
+
+    func authenticated(_ body: String) -> String {
+        body + "|" + mac(key, body).base64EncodedString()
+    }
+
+    func pair(_ receiver: ReceiverProtocol, allow: Bool = true) throws -> String {
+        let nonce = randomKey(.bits128).base64EncodedString()
+        let near = request(receiver, "NEAR|" + nonce)!.components(separatedBy: "|")
+        precondition(near.count == 4 && near[0] == "PC" && near[1] == nonce && validID(near[2]))
+        let commitment = Data(SHA256.hash(data: secret)).base64EncodedString()
+        let join = ["JOIN", near[2], commitment, label].joined(separator: "|")
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        var answer: String?
+        repeat {
+            answer = request(receiver, join)
+            if answer == nil { Thread.sleep(forTimeInterval: 0.02) }
+        } while answer == nil && ProcessInfo.processInfo.systemUptime < deadline
+        guard let offer = answer else { fatalError("No KEY") }
+        let fields = offer.components(separatedBy: "|")
+        precondition(fields.count == 9 && fields[0] == "KEY" && fields[1] == near[2] && fields[2] == near[3])
+        precondition(fields[4] == commitment && fields[5] == label && validID(fields[3]))
+        precondition(request(receiver, join) == offer)
+        let cipher = try encryptSecret(secret, modulus: Data(base64Encoded: fields[7])!,
+                                       exponent: Data(base64Encoded: fields[8])!)
+        let link = fields[3]
+        let open = "OPEN|" + link + "|" + cipher
+        let wait = "WAIT|" + mac(key, "wait|" + offer).base64EncodedString()
+        precondition(request(receiver, open) == wait && request(receiver, open) == wait)
+        let digits = mac(key, "compare|" + offer).prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        precondition(receiver.invite?.code == String(format: "%06u", digits % 1_000_000))
+        let hello = authenticated(["H", link, nonce, "pair", label].joined(separator: "|"))
+        precondition(request(receiver, hello) == nil)
+        try receiver.decide(id: link, allow: allow, now: 1)
+        precondition(receiver.invite == nil)
+        if allow {
+            _ = connect(receiver, link: link, mode: "pair")
+        } else {
+            precondition(request(receiver, hello) == nil)
+        }
+        return link
+    }
+
+    func connect(_ receiver: ReceiverProtocol, link: String, mode: String) -> SymmetricKey {
+        let nonce = randomKey(.bits128).base64EncodedString()
+        let prefix = [link, nonce, mode, label].joined(separator: "|")
+        let hello = authenticated("H|" + prefix)
+        guard let challenge = request(receiver, hello) else { fatalError("No challenge") }
+        precondition(request(receiver, hello) == challenge)
+        let fields = challenge.components(separatedBy: "|")
+        let transcript = prefix + "|" + fields[5]
+        precondition(challenge == authenticated("C|" + transcript))
+        let finish = authenticated(["F", link, nonce, fields[5], mode].joined(separator: "|"))
+        let ok = "OK|" + mac(key, "OK|" + transcript).base64EncodedString()
+        precondition(request(receiver, finish) == ok && request(receiver, finish) == ok)
+        return SymmetricKey(data: mac(key, "mac|" + transcript))
+    }
+}
+
+@main
+struct IOSReceiverTest {
+    static func main() throws {
+        let hotspot = LocalLAN(name: "bridge100", ip: 0xac140a01, mask: 0xfffffff0)
+        precondition(hotspot.address == "172.20.10.1")
+        precondition(hotspot.accepts(0xac140a02) && hotspot.accepts(0xac140a0e))
+        precondition(!hotspot.accepts(hotspot.ip) && !hotspot.accepts(0xac140a00))
+        precondition(!hotspot.accepts(0xac140a0f) && !hotspot.accepts(0xac140a12))
+        testStream()
+        let store = MemoryStorage()
+        let original = ReceiverProtocol(storage: store)
+        try original.load()
+        let a = TestSender(host: "192.0.2.10")
+        let b = TestSender(host: "192.0.2.11")
+        _ = try a.pair(original, allow: false)
+        precondition(original.sources.isEmpty)
+        let first = try a.pair(original)
+        let second = try b.pair(original)
+        try original.setVolume(id: first, percent: 35)
+        let receiver = ReceiverProtocol(storage: store)
+        try receiver.load()
+        precondition(receiver.sources.map(\.volume) == [35, 100])
+        var ended: [String] = []
+        var played: [String] = []
+        receiver.onEnd = { ended.append($0) }
+        receiver.onPCM = { id, _, _ in played.append(id) }
+        let keyA = a.connect(receiver, link: first, mode: "play")
+        let keyB = b.connect(receiver, link: second, mode: "play")
+        precondition(ended.isEmpty && receiver.sources.allSatisfy { $0.connected })
+        receiver.handle(audio(0, keyA), host: b.host, now: 2) { _ in fatalError("Wrong host accepted") }
+        receiver.handle(audio(0, keyA), host: a.host, now: 2) { _ in }
+        receiver.handle(audio(0, keyB), host: b.host, now: 2) { _ in }
+        precondition(played == [first, second])
+        precondition(receiver.playing(at: 2) == Set([first, second]))
+        precondition(receiver.playing(at: 4).isEmpty)
+        try receiver.forget(id: first)
+        receiver.handle(audio(1, keyA), host: a.host, now: 3) { _ in }
+        precondition(played.count == 2 && ended == [first] && store.levels[first] == nil)
+        receiver.tick(now: 13)
+        precondition(ended == [first, second])
+        let reloaded = ReceiverProtocol(storage: store)
+        try reloaded.load()
+        precondition(reloaded.sources.map(\.id) == [second])
+        print("PASS: approved and rejected pairing, two senders, saved levels, expiry, revocation")
+    }
+}

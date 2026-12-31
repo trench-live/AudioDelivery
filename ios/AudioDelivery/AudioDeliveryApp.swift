@@ -3,9 +3,10 @@ import SwiftUI
 @main
 struct AudioDeliveryApp: App {
     @StateObject private var model = SenderModel()
+    @StateObject private var input = ReceiverModel()
 
     var body: some Scene {
-        WindowGroup { SenderView(model: model) }
+        WindowGroup { DeliveryView(model: model, input: input) }
     }
 }
 
@@ -63,6 +64,13 @@ final class SenderModel: ObservableObject {
         stop()
         phase = .loading
         client.forget()
+    }
+
+    func changeAddress(_ host: String) {
+        guard phase == .idle, receiver != nil else { return }
+        error = nil
+        phase = .connecting
+        client.updateAddress(host)
     }
 
     private func stop(_ message: String? = nil) {
@@ -123,10 +131,15 @@ final class SenderModel: ObservableObject {
     }
 }
 
-private struct SenderView: View {
+private struct DeliveryView: View {
     @ObservedObject var model: SenderModel
+    @ObservedObject var input: ReceiverModel
+    @AppStorage("showReceiver") private var showReceiver = false
+    @Environment(\.scenePhase) private var scenePhase
     @FocusState private var editing: Bool
     @State private var confirmForget = false
+    @State private var editAddress = false
+    @State private var newAddress = ""
     @Environment(\.colorScheme) private var scheme
     private let pine = Color(red: 0.09, green: 0.24, blue: 0.20)
     private let mint = Color(red: 0.75, green: 0.96, blue: 0.81)
@@ -143,77 +156,17 @@ private struct SenderView: View {
                 }
                 .padding(.vertical, 12)
 
-                VStack(alignment: .leading, spacing: 20) {
-                    HStack {
-                        Text(model.status).font(.title2.bold())
-                        Spacer()
-                        if model.phase == .playing {
-                            Image(systemName: "waveform").foregroundStyle(accent).font(.title2)
-                        } else if [.finding, .connecting, .loading].contains(model.phase) {
-                            ProgressView()
-                        }
-                    }
-                    if let receiver = model.receiver {
-                        HStack(spacing: 12) {
-                            Image(systemName: "hifispeaker.fill").font(.title2).foregroundStyle(accent)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(receiver).font(.headline).lineLimit(2)
-                                Text(model.address).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Menu {
-                                Button("Забыть устройство", role: .destructive) { confirmForget = true }
-                            } label: {
-                                Image(systemName: "ellipsis.circle").font(.title2).frame(width: 44, height: 44)
-                            }
-                            .accessibilityLabel("Настройки приёмника")
-                            .disabled(!idle)
-                        }
-                    } else if model.phase == .verifying {
-                        Text(model.digits).font(.system(size: 42, weight: .semibold, design: .rounded))
-                            .monospacedDigit().foregroundStyle(accent).frame(maxWidth: .infinity)
-                        hint("Сверьте цифры на обоих устройствах. Если они совпадают, подтвердите подключение на приёмнике.")
-                    } else if model.phase != .loading {
-                        hint("Включите приём в AudioDelivery на ПК или Android. Подключите iPhone к той же сети.")
-                        TextField("IP-адрес приёмника", text: $model.address)
-                            .focused($editing).keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
-                            .font(.title3.monospacedDigit()).padding(15)
-                            .background(accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
-                            .disabled(!idle)
-                    }
-                    if let message = model.error {
-                        Label(message, systemImage: "exclamationmark.circle").font(.subheadline)
-                            .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-                    }
-                    Button {
-                        editing = false
-                        model.performAction()
-                    } label: {
-                        Label(idle ? (pairing ? "Подключить" : "Передавать звук") :
-                                (pairing ? "Отменить" : "Остановить"),
-                              systemImage: idle ? (pairing ? "link" : "play.fill") : "stop.fill")
-                            .font(.headline).frame(maxWidth: .infinity, minHeight: 54)
-                            .background(accent, in: RoundedRectangle(cornerRadius: 17))
-                            .foregroundStyle(scheme == .dark ? pine : mint)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(model.phase == .loading || (pairing && idle && model.address.isEmpty))
+                Picker("Режим работы", selection: $showReceiver) {
+                    Text("Передача").tag(false)
+                    Text("Приём").tag(true)
                 }
-                .card()
+                .pickerStyle(.segmented)
+                .disabled(!idle || input.state.enabled || input.changing)
 
-                if !pairing {
-                    VStack(spacing: 14) {
-                        HStack {
-                            Text("Громкость передачи").font(.headline)
-                            Spacer()
-                            Text("\(Int(model.volume)) %").monospacedDigit().foregroundStyle(accent)
-                        }
-                        Slider(value: $model.volume, in: 0...100, step: 1)
-                            .accessibilityLabel("Громкость передачи")
-                            .accessibilityValue("\(Int(model.volume)) %")
-                    }
-                    .card()
-                    hint("В системном окне выберите весь экран. AudioDelivery отправляет только звук, без изображения и микрофона.")
+                if showReceiver {
+                    ReceiverControls(model: input, accent: accent)
+                } else {
+                    sender
                 }
             }
             .padding(20).frame(maxWidth: 540)
@@ -221,9 +174,98 @@ private struct SenderView: View {
         .scrollDismissesKeyboard(.interactively)
         .background(accent.opacity(0.045).ignoresSafeArea())
         .tint(accent)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { input.service.foreground() }
+        }
+        .alert("Новый адрес приёмника", isPresented: $editAddress) {
+            TextField("IP-адрес", text: $newAddress).keyboardType(.numbersAndPunctuation)
+            Button("Проверить") { model.changeAddress(newAddress) }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Включите приём на том же устройстве. После проверки адрес обновится без нового сопряжения.")
+        }
         .confirmationDialog("Забыть приёмник?", isPresented: $confirmForget, titleVisibility: .visible) {
             Button("Забыть", role: .destructive) { model.forget() }
             Button("Отмена", role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder private var sender: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack {
+                Text(model.status).font(.title2.bold())
+                Spacer()
+                if model.phase == .playing {
+                    Image(systemName: "waveform").foregroundStyle(accent).font(.title2)
+                } else if [.finding, .connecting, .loading].contains(model.phase) {
+                    ProgressView()
+                }
+            }
+            if let receiver = model.receiver {
+                HStack(spacing: 12) {
+                    Image(systemName: "hifispeaker.fill").font(.title2).foregroundStyle(accent)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(receiver).font(.headline).lineLimit(2)
+                        Text(model.address).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Menu {
+                        Button("Изменить IP-адрес") {
+                            newAddress = model.address
+                            editAddress = true
+                        }
+                        Button("Забыть устройство", role: .destructive) { confirmForget = true }
+                    } label: {
+                        Image(systemName: "ellipsis.circle").font(.title2).frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Настройки приёмника")
+                    .disabled(!idle)
+                }
+            } else if model.phase == .verifying {
+                Text(model.digits).font(.system(size: 42, weight: .semibold, design: .rounded))
+                    .monospacedDigit().foregroundStyle(accent).frame(maxWidth: .infinity)
+                hint("Сверьте цифры на обоих устройствах. Если они совпадают, подтвердите подключение на приёмнике.")
+            } else if model.phase != .loading {
+                hint("Включите приём на другом устройстве и подключитесь к одной сети Wi-Fi.")
+                TextField("IP-адрес приёмника", text: $model.address)
+                    .focused($editing).keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
+                    .font(.title3.monospacedDigit()).padding(15)
+                    .background(accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
+                    .disabled(!idle)
+            }
+            if let message = model.error {
+                Label(message, systemImage: "exclamationmark.circle").font(.subheadline)
+                    .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            Button {
+                editing = false
+                model.performAction()
+            } label: {
+                Label(idle ? (pairing ? "Подключить" : "Передавать звук") :
+                        (pairing ? "Отменить" : "Остановить"),
+                      systemImage: idle ? (pairing ? "link" : "play.fill") : "stop.fill")
+                    .font(.headline).frame(maxWidth: .infinity, minHeight: 54)
+                    .background(accent, in: RoundedRectangle(cornerRadius: 17))
+                    .foregroundStyle(scheme == .dark ? pine : mint)
+            }
+            .buttonStyle(.plain)
+            .disabled(model.phase == .loading || (pairing && idle && model.address.isEmpty))
+        }
+        .card()
+
+        if !pairing {
+            VStack(spacing: 14) {
+                HStack {
+                    Text("Громкость передачи").font(.headline)
+                    Spacer()
+                    Text("\(Int(model.volume)) %").monospacedDigit().foregroundStyle(accent)
+                }
+                Slider(value: $model.volume, in: 0...100, step: 1)
+                    .accessibilityLabel("Громкость передачи")
+                    .accessibilityValue("\(Int(model.volume)) %")
+            }
+            .card()
+            hint("В системном окне выберите весь экран. AudioDelivery отправляет только звук, без изображения и микрофона.")
         }
     }
 
@@ -232,7 +274,7 @@ private struct SenderView: View {
     }
 }
 
-private extension View {
+extension View {
     func card() -> some View {
         padding(20)
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 26))

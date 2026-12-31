@@ -1,0 +1,187 @@
+import SwiftUI
+import AVKit
+
+final class ReceiverModel: ObservableObject {
+    @Published private(set) var state = ReceiverState()
+    @Published private(set) var changing = false
+    private var requested: Bool?
+    let service = ReceiverService()
+
+    init() {
+        service.onState = { [weak self] value in
+            guard let self else { return }
+            self.state = value
+            if self.requested == value.enabled || !value.issue.isEmpty {
+                self.requested = nil
+                self.changing = false
+            }
+        }
+        service.restore()
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard !changing, enabled != state.enabled else { return }
+        changing = true
+        requested = enabled
+        service.enable(enabled)
+    }
+
+    var status: String {
+        if !state.enabled { return "Приём выключен" }
+        if !state.audioIssue.isEmpty { return "Ошибка воспроизведения" }
+        if !state.networkIssue.isEmpty { return "Проверьте сеть" }
+        if state.addresses.isEmpty { return "Ждём Wi-Fi" }
+        if state.playing.isEmpty { return "Ожидаем звук" }
+        return state.route.isEmpty ? "Буферизация…" : "Принимаем звук"
+    }
+}
+
+private struct RoutePicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView(frame: .zero)
+        picker.prioritizesVideoDevices = false
+        picker.tintColor = .label
+        picker.activeTintColor = .systemTeal
+        return picker
+    }
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+struct ReceiverControls: View {
+    @ObservedObject var model: ReceiverModel
+    let accent: Color
+    @State private var removing: ReceiverSource?
+    private var state: ReceiverState { model.state }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Toggle(isOn: Binding(get: { state.enabled }, set: model.setEnabled)) {
+                Text("Принимать звук").font(.title3.bold())
+            }
+            .disabled(model.changing)
+
+            if state.enabled {
+                HStack(spacing: 12) {
+                    Image(systemName: state.playing.isEmpty ? "antenna.radiowaves.left.and.right" : "waveform")
+                        .foregroundStyle(accent).font(.title2).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.status).font(.headline)
+                        if !state.route.isEmpty {
+                            Text(state.route).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    RoutePicker().frame(width: 44, height: 44)
+                        .accessibilityLabel("Выбрать аудиовыход")
+                }
+                if !state.addresses.isEmpty {
+                    Divider()
+                    Text("Адрес iPhone").font(.subheadline).foregroundStyle(.secondary)
+                    ForEach(state.addresses, id: \.self) { address in
+                        HStack {
+                            Text(verbatim: address)
+                                .font(.system(.title2, design: .rounded).weight(.semibold))
+                                .monospacedDigit().foregroundStyle(accent)
+                                .textSelection(.enabled).lineLimit(1).minimumScaleFactor(0.7)
+                            Spacer()
+                            ShareLink(item: address) {
+                                Image(systemName: "square.and.arrow.up")
+                                    .frame(width: 44, height: 36)
+                            }
+                            .accessibilityLabel("Поделиться адресом")
+                        }
+                    }
+                    if state.playing.isEmpty {
+                        Text("На отправителе добавьте устройство по этому адресу. Оставьте приложение открытым до начала воспроизведения.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                Text("Включите приём, чтобы слушать несколько устройств через iPhone или подключённую акустику.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            issue(state.issue)
+            issue(state.networkIssue)
+            issue(state.audioIssue)
+        }
+        .card()
+        .alert("Подключить источник?", isPresented: Binding(
+            get: { state.invite != nil }, set: { _ in }
+        ), presenting: state.invite) { invite in
+            Button("Подключить") { model.service.decide(invite.id, allow: true) }
+            Button("Отклонить", role: .cancel) { model.service.decide(invite.id, allow: false) }
+        } message: { invite in
+            Text("\(invite.name)\n\n\(invite.code.prefix(3)) \(invite.code.suffix(3))\n\nПроверьте, что цифры на обоих устройствах совпадают.")
+        }
+        if !state.sources.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Источники").font(.title2.bold())
+                ForEach(state.sources) { source in
+                    SourceControl(source: source, playing: state.playing.contains(source.id),
+                                  accent: accent, service: model.service) {
+                        removing = source
+                    }
+                }
+            }
+            .confirmationDialog("Забыть источник?", isPresented: Binding(
+                get: { removing != nil }, set: { if !$0 { removing = nil } }
+            ), titleVisibility: .visible, presenting: removing) { source in
+                Button("Забыть", role: .destructive) { model.service.forget(source.id) }
+                Button("Отмена", role: .cancel) {}
+            } message: { source in
+                Text("Для подключения \(source.name) потребуется снова сверить код.")
+            }
+        }
+    }
+
+    @ViewBuilder private func issue(_ text: String) -> some View {
+        if !text.isEmpty {
+            Label(text, systemImage: "exclamationmark.circle").font(.subheadline)
+                .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct SourceControl: View {
+    let source: ReceiverSource
+    let playing: Bool
+    let accent: Color
+    let service: ReceiverService
+    let forget: () -> Void
+    @State private var adjustment: Double?
+
+    var body: some View {
+        let value = adjustment ?? Double(source.volume)
+        VStack(spacing: 12) {
+            HStack(spacing: 12) {
+                Image(systemName: value == 0 ? "speaker.slash.fill" : (playing ? "waveform" : "speaker.fill"))
+                    .foregroundStyle(playing ? accent : Color.secondary)
+                    .frame(width: 25).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(source.name).font(.headline).lineLimit(2)
+                    Text(playing ? "Поток активен" : (source.connected ? "Подключено" : "Не в сети"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Menu {
+                    Button("Забыть устройство", role: .destructive, action: forget)
+                } label: {
+                    Image(systemName: "ellipsis.circle").font(.title2).frame(width: 44, height: 44)
+                }.accessibilityLabel("Настройки источника")
+            }
+            HStack {
+                Slider(value: Binding(get: { value }, set: { newValue in
+                    adjustment = newValue
+                    service.volume(source.id, percent: Int(newValue))
+                }), in: 0...100, step: 1, onEditingChanged: { editing in
+                    if !editing { adjustment = nil }
+                })
+                .accessibilityLabel("Громкость \(source.name)")
+                .accessibilityValue("\(Int(value)) %")
+                Text("\(Int(value)) %").font(.subheadline.monospacedDigit())
+                    .frame(minWidth: 48, alignment: .trailing)
+            }
+        }
+        .card()
+    }
+}

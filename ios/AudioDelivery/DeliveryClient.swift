@@ -15,7 +15,7 @@ enum DeliveryEvent {
     case failed(String)
 }
 
-private struct DeliveryError: LocalizedError {
+struct DeliveryError: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
@@ -72,8 +72,54 @@ private struct ReceiverPair: Codable {
     }
 }
 
-private func validID(_ value: String) -> Bool {
+func validID(_ value: String) -> Bool {
     value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+}
+
+/// The interface address and mask are in host byte order. Do not bind a receiver
+/// to cellular, loopback or a VPN even when one of them is the default route.
+struct LocalLAN: Equatable {
+    let name: String
+    let ip: UInt32
+    let mask: UInt32
+
+    var address: String { Self.format(ip) }
+
+    static func format(_ value: UInt32) -> String {
+        "\(value >> 24).\((value >> 16) & 255).\((value >> 8) & 255).\(value & 255)"
+    }
+
+    func accepts(_ value: UInt32) -> Bool {
+        guard mask != 0, value != ip, value >> 24 > 0, value >> 24 < 224,
+              value >> 24 != 127, (value & mask) == (ip & mask) else { return false }
+        let hosts = ~mask
+        return hosts <= 1 || (value != (ip & mask) && value != (ip | hosts))
+    }
+
+    static func available() -> [LocalLAN] {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let head = list else { return [] }
+        defer { freeifaddrs(head) }
+        var result: [LocalLAN] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = head
+        while let pointer = cursor {
+            let item = pointer.pointee
+            cursor = item.ifa_next
+            guard item.ifa_flags & UInt32(IFF_UP) != 0,
+                  let local = item.ifa_addr, local.pointee.sa_family == sa_family_t(AF_INET),
+                  let netmask = item.ifa_netmask else { continue }
+            let name = String(cString: item.ifa_name)
+            guard name == "en0" || name == "bridge100" else { continue }
+            func read(_ pointer: UnsafeMutablePointer<sockaddr>) -> UInt32 {
+                pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                    UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+                }
+            }
+            let lan = LocalLAN(name: name, ip: read(local), mask: read(netmask))
+            if lan.ip != 0 && lan.mask != 0 && !result.contains(lan) { result.append(lan) }
+        }
+        return result.sorted { $0.name < $1.name }
+    }
 }
 
 private func localAddress(_ host: String) throws -> IPv4Address {
@@ -84,47 +130,27 @@ private func localAddress(_ host: String) throws -> IPv4Address {
           let first = address.rawValue.first, first > 0, first < 224, first != 127 else {
         throw DeliveryError("Введите IPv4-адрес приёмника в сети Wi-Fi.")
     }
-    var interfaces: UnsafeMutablePointer<ifaddrs>?
-    guard getifaddrs(&interfaces) == 0, let head = interfaces else {
-        throw DeliveryError("Не удалось определить адрес Wi-Fi.")
-    }
-    defer { freeifaddrs(head) }
     let target = address.rawValue.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-    var cursor: UnsafeMutablePointer<ifaddrs>? = head
-    while let pointer = cursor {
-        let entry = pointer.pointee
-        cursor = entry.ifa_next
-        guard String(cString: entry.ifa_name) == "en0",
-              entry.ifa_flags & UInt32(IFF_UP) != 0,
-              let local = entry.ifa_addr, local.pointee.sa_family == sa_family_t(AF_INET),
-              let netmask = entry.ifa_netmask else { continue }
-        let ip = local.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
-            UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
-        }
-        let mask = netmask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
-            UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
-        }
-        guard mask != 0, target != ip, (ip & mask) == (target & mask) else { continue }
-        if ~mask > 1 && (target == (ip & mask) || target == (ip | ~mask)) { continue }
+    if LocalLAN.available().contains(where: { $0.name == "en0" && $0.accepts(target) }) {
         return address
     }
     throw DeliveryError("Подключите iPhone и приёмник к одной сети Wi-Fi и проверьте IP-адрес.")
 }
 
-private func randomKey(_ size: SymmetricKeySize) -> Data {
+func randomKey(_ size: SymmetricKeySize) -> Data {
     SymmetricKey(size: size).withUnsafeBytes { Data($0) }
 }
 
-private func mac(_ key: SymmetricKey, _ text: String) -> Data {
+func mac(_ key: SymmetricKey, _ text: String) -> Data {
     Data(HMAC<SHA256>.authenticationCode(for: Data(text.utf8), using: key))
 }
 
-private func authentic(_ tag: String, _ key: SymmetricKey, _ text: String) -> Bool {
+func authentic(_ tag: String, _ key: SymmetricKey, _ text: String) -> Bool {
     guard let bytes = Data(base64Encoded: tag) else { return false }
     return HMAC<SHA256>.isValidAuthenticationCode(bytes, authenticating: Data(text.utf8), using: key)
 }
 
-private func encryptSecret(_ secret: Data, modulus: Data, exponent: Data) throws -> String {
+func encryptSecret(_ secret: Data, modulus: Data, exponent: Data) throws -> String {
     guard modulus.count == 256, modulus[0] >= 128, exponent == Data([1, 0, 1]) else {
         throw DeliveryError("Некорректный ключ приёмника.")
     }
@@ -141,7 +167,7 @@ private func encryptSecret(_ secret: Data, modulus: Data, exponent: Data) throws
     return (cipher as Data).base64EncodedString()
 }
 
-private extension Data {
+extension Data {
     mutating func appendBigEndian<T: FixedWidthInteger>(_ value: T) {
         Swift.withUnsafeBytes(of: value.bigEndian) { append(contentsOf: $0) }
     }
@@ -302,6 +328,21 @@ final class DeliveryClient {
         }
     }
 
+    // On another Wi-Fi network the same receiver may have a different IP.
+    // Save the new address only once the receiver proves it is the paired one.
+    func updateAddress(_ host: String) {
+        perform { client in
+            guard let saved = try ReceiverPair.load() else {
+                throw DeliveryError("Сначала подключите приёмник.")
+            }
+            client.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidate = ReceiverPair(name: saved.name, host: client.host,
+                                         link: saved.link, secret: saved.secret)
+            try client.open(confirming: candidate)
+            client.startTimer()
+        }
+    }
+
     func start() {
         perform { client in
             guard let pair = try ReceiverPair.load() else {
@@ -383,7 +424,7 @@ final class DeliveryClient {
         nextSend = now + min(3, Double(retries) * 0.5)
     }
 
-    private func open() throws {
+    private func open(confirming candidate: ReceiverPair? = nil) throws {
         let address = try localAddress(host)
         let parameters = NWParameters.udp
         parameters.requiredInterfaceType = .wifi
@@ -400,7 +441,9 @@ final class DeliveryClient {
         }
         socket.start(queue: queue)
         receive(socket)
-        if let pair = playing {
+        if let candidate {
+            hello(candidate, mode: "pair", timeout: 5)
+        } else if let pair = playing {
             hello(pair, mode: "play")
         } else {
             let nonce = randomKey(.bits128).base64EncodedString()
@@ -476,12 +519,12 @@ final class DeliveryClient {
         transmit(request)
     }
 
-    private func hello(_ pair: ReceiverPair, mode: String) {
+    private func hello(_ pair: ReceiverPair, mode: String, timeout: TimeInterval? = nil) {
         let nonce = randomKey(.bits128).base64EncodedString()
         let prefix = "\(pair.link)|\(nonce)|\(mode)|\(label)"
         let body = "H|" + prefix
         ask(body + "|" + mac(pair.key, body).base64EncodedString(),
-            expecting: .challenge(pair, prefix: prefix, mode: mode), timeout: mode == "pair" ? 45 : 4)
+            expecting: .challenge(pair, prefix: prefix, mode: mode), timeout: timeout ?? (mode == "pair" ? 45 : 4))
     }
 
     private func handle(_ text: String) throws {
