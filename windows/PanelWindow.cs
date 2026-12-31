@@ -146,15 +146,38 @@ sealed class PanelWindow : UiWindow {
         }
     }
     void StopSending(){if(sender!=null){sender.Dispose();sender=null;}transmit.Text="Передавать";}
+    bool ChooseSearch(out string host){
+        host=null;
+        using(var choose=new UiWindow("Добавить приёмник",396,230)){
+            var search=ActionButton("Найти в сети",true);
+            search.SetBounds(24,58,348,42);search.DialogResult=DialogResult.OK;
+            var help=Caption("Или укажите IP-адрес с экрана приёмника",10,Muted);
+            help.SetBounds(24,118,348,28);
+            var box=new Surface();box.SetBounds(24,154,214,44);
+            var input=new TextBox {BorderStyle=BorderStyle.None,ForeColor=Ink,Font=new Font("Segoe UI",12),
+                AccessibleName="IP-адрес приёмника",MaxLength=15};
+            input.SetBounds(14,10,186,24);box.Controls.Add(input);
+            var direct=ActionButton("По IP",false);
+            direct.SetBounds(248,154,124,44);direct.DialogResult=DialogResult.Yes;direct.Enabled=false;
+            input.TextChanged+=(s,e)=>{direct.Enabled=input.Text.Trim().Length!=0;choose.AcceptButton=direct.Enabled?direct:search;};
+            choose.Controls.AddRange(new Control[]{search,help,box,direct});
+            choose.AcceptButton=search;
+            var result=choose.ShowDialog(this);
+            if(result==DialogResult.Yes)host=input.Text.Trim();
+            return result==DialogResult.OK || result==DialogResult.Yes;
+        }
+    }
     async Task AddComputer(){
         if(pairing)return;
+        string host;if(!ChooseSearch(out host))return;
         pairing=true;int ticket=++operation;
         Form approval=null;
         try{
             sendState.Text="Поиск устройств…";
-            var found=await Task.Run(()=>{using(var link=new PcLink())return link.Discover(receiver.PcId);});
+            var found=await Task.Run(()=>{using(var link=new PcLink())return link.Discover(receiver.PcId,host);});
             if(ticket!=operation)return;
-            if(found.Length==0)throw new IOException("Включите приём на телефоне или ПК в той же сети.");
+            if(found.Length==0)throw new IOException(host==null?"Включите приём на телефоне или ПК в той же сети.":
+                "Приёмник не ответил. Проверьте IP-адрес и включите приём звука.");
             Destination selected=found[0];
             if(found.Length>1){
                 using(var choose=new UiWindow("Выберите устройство",380,300)){
@@ -166,6 +189,21 @@ sealed class PanelWindow : UiWindow {
                 }
             }
             var pc=selected;
+            // Re-entering the address after DHCP changes should not leave a second
+            // pairing on the same receiver. Only trust the new host after proof.
+            var saved=destinations.Items.FirstOrDefault(d=>d.Id==pc.Id);
+            if(saved!=null){
+                pc.Key=saved.Key;pc.Link=saved.Link;
+                bool known=await Task.Run(()=>{
+                    try{using(var link=new PcLink())link.Connect(pc,"pair");return true;}
+                    catch(IOException){return false;}
+                });
+                if(ticket!=operation)return;
+                if(known){
+                    pc.Name=saved.Name;
+                    destinations.Add(pc);destinations.Selected=pc.Id;ReloadTargets();sendState.Text="Уже подключён";return;
+                }
+            }
             string digits=await Task.Run(()=>{using(var link=new PcLink())return link.BeginPair(pc);});
             if(ticket!=operation)return;
             approval=new UiWindow(pc.Name,410,210);
@@ -183,7 +221,7 @@ sealed class PanelWindow : UiWindow {
             }
             if(ticket!=operation||cancelled)return;
             if(!approved)throw new IOException("Запрос не подтверждён.");
-            destinations.Add(pc);ReloadTargets();sendState.Text="Подключён";
+            destinations.Add(pc);destinations.Selected=pc.Id;ReloadTargets();sendState.Text="Подключён";
         }catch(Exception e){if(ticket==operation){sendState.Text="Подключение не завершено";UI.Error(this,e.Message);}}
         finally{if(approval!=null)approval.Dispose();pairing=false;}
     }

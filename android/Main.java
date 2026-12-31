@@ -163,7 +163,7 @@ public class Main extends Activity {
     }
     private void chooseComputer() {
         java.util.List<String> ids=devices.ids();
-        if(ids.isEmpty()) { discover(); return; }
+        if(ids.isEmpty()) { addReceiver(); return; }
         String[] labels=new String[ids.size()];
         for(int i=0;i<labels.length;i++) labels[i]=devices.label(ids.get(i),ids);
         new android.app.AlertDialog.Builder(this).setTitle("Сохранённые приёмники")
@@ -177,7 +177,25 @@ public class Main extends Activity {
                         if(id.equals(devices.selected())) stopService(new Intent(this,Stream.class));
                         try {devices.forget(id);updateComputer();} catch(Exception e){error(e);}
                     }).setNegativeButton("Отмена",null).show();
-            }).setPositiveButton("Добавить устройство",(d,w)->discover()).setNegativeButton("Закрыть",null).show();
+            }).setPositiveButton("Добавить устройство",(d,w)->addReceiver()).setNegativeButton("Закрыть",null).show();
+    }
+    private void addReceiver(){
+        new android.app.AlertDialog.Builder(this).setTitle("Добавить приёмник")
+            .setItems(new String[]{"Найти в сети","По IP-адресу"},(d,i)->{
+                if(i==0)discover(null);else enterAddress("");
+            }).setNegativeButton("Отмена",null).show();
+    }
+    private void enterAddress(String previous){
+        LinearLayout box=column();box.setPadding(dp(24),dp(8),dp(24),0);
+        android.widget.EditText address=new android.widget.EditText(this);
+        address.setHint("IP-адрес приёмника");address.setSingleLine(true);
+        address.setKeyListener(android.text.method.DigitsKeyListener.getInstance("0123456789."));
+        address.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(15)});
+        address.setText(previous);address.setSelection(previous.length());box.addView(address);
+        new android.app.AlertDialog.Builder(this).setTitle("По IP-адресу")
+            .setMessage("Адрес указан на экране приёма iPhone.").setView(box)
+            .setPositiveButton("Подключить",(d,w)->discover(address.getText().toString()))
+            .setNegativeButton("Отмена",null).show();
     }
     private volatile int attempt;
     private android.app.AlertDialog progress;
@@ -194,22 +212,24 @@ public class Main extends Activity {
         if(progress!=null){progress.dismiss();progress=null;}
         updateComputer();
     }
-    private void failed(int ticket,Exception e) {
+    private void failed(int ticket,Exception e) {failed(ticket,e,null);}
+    private void failed(int ticket,Exception e,String host) {
         runOnUiThread(()->{
             if(ticket!=attempt)return;
             finishAttempt(ticket);
             new android.app.AlertDialog.Builder(this).setTitle("Подключение не завершено")
-                .setMessage(e.getLocalizedMessage()).setPositiveButton("Повторить",(d,w)->discover())
+                .setMessage(e.getLocalizedMessage()).setPositiveButton(host==null?"Повторить":"Исправить адрес",
+                    (d,w)->{if(host==null)addReceiver();else enterAddress(host);})
                 .setNegativeButton("Закрыть",null).show();
         });
     }
     private void error(Exception e){Toast.makeText(this,e.getLocalizedMessage(),Toast.LENGTH_LONG).show();}
-    private void discover() {
+    private void discover(String host) {
         int ticket=++attempt; pairing=true;updateComputer();
         showProgress("Поиск приёмника","Ищем приёмник в вашей сети…",ticket);
         new Thread(()->{
             try(Nearby nearby=new Nearby(this)){
-                java.util.List<Nearby.Pc> pcs=nearby.discover();
+                java.util.List<Nearby.Pc> pcs=nearby.discover(host);
                 runOnUiThread(()->{
                     if(ticket!=attempt)return;
                     if(pcs.size()==1){pair(pcs.get(0),ticket);return;}
@@ -219,7 +239,7 @@ public class Main extends Activity {
                     progress=new android.app.AlertDialog.Builder(this).setTitle("Выберите приёмник")
                         .setItems(names,(d,i)->pair(pcs.get(i),ticket)).setOnCancelListener(d->finishAttempt(ticket)).show();
                 });
-            }catch(Exception e){failed(ticket,e);}
+            }catch(Exception e){failed(ticket,e,host);}
         },"Find computers").start();
     }
     private void pair(Nearby.Pc pc,int ticket){pair(pc,ticket,false);}
@@ -232,10 +252,11 @@ public class Main extends Activity {
                     javax.crypto.SecretKey saved=devices.key(known);
                     if(saved!=null){
                         try{
-                            SecureLink.connect(this,known,pc.host,saved,"pair");
+                            SecureLink verified=SecureLink.connect(this,known,pc.host,saved,"pair");
                             runOnUiThread(()->{
                                 if(ticket!=attempt)return;
                                 if(!pc.id.equals(devices.selected()))stopService(new Intent(this,Stream.class));
+                                devices.rememberHost(pc.id,verified.peer.getHostAddress());
                                 devices.select(pc.id);finishAttempt(ticket);
                                 Toast.makeText(this,"Устройство уже сопряжено",Toast.LENGTH_SHORT).show();
                             });
@@ -293,7 +314,7 @@ public class Main extends Activity {
                 new Thread(()->{try(java.io.OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
                     if(out==null)throw new java.io.IOException();
                     ReceiveService receiver=ReceiveService.current;
-                    out.write(("AudioDelivery 2.9.3 · Android\n"+(receiver==null?Stream.diagnostic():receiver.diagnostic())+"\n\n"+Events.read(this)).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.write(("AudioDelivery 2.9.4 · Android\n"+(receiver==null?Stream.diagnostic():receiver.diagnostic())+"\n\n"+Events.read(this)).getBytes(java.nio.charset.StandardCharsets.UTF_8));
                     runOnUiThread(()->Toast.makeText(this,"Журнал сохранён",Toast.LENGTH_SHORT).show());
                 }catch(Exception e){runOnUiThread(()->Toast.makeText(this,"Не удалось сохранить журнал",Toast.LENGTH_LONG).show());}},"Export log").start();
             }return;

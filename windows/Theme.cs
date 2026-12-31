@@ -131,8 +131,8 @@ sealed class ScrollArea : Panel {
 sealed class UiSelect : UiButton {
     public readonly List<object> Items=new List<object>();object selected;
     public event EventHandler SelectedIndexChanged;
-    public object SelectedItem{get{return selected;}set{if(selected==value)return;selected=value;Text=selected==null?"Выбрать ПК":selected.ToString();Invalidate();if(SelectedIndexChanged!=null)SelectedIndexChanged(this,EventArgs.Empty);}}
-    public UiSelect(){Text="Выбрать ПК";AccessibleRole=AccessibleRole.ComboBox;}
+    public object SelectedItem{get{return selected;}set{if(selected==value)return;selected=value;Text=selected==null?"Выбрать приёмник":selected.ToString();Invalidate();if(SelectedIndexChanged!=null)SelectedIndexChanged(this,EventArgs.Empty);}}
+    public UiSelect(){Text="Выбрать приёмник";AccessibleRole=AccessibleRole.ComboBox;}
     protected override void OnPaint(PaintEventArgs e){base.OnPaint(e);UI.Glyph(e.Graphics,"chevron",new Rectangle(Width-28,0,22,Height),Enabled?UI.Ink:UI.Muted);}
     protected override void OnClick(EventArgs e){base.OnClick(e);if(Items.Count==0)return;
         var area=new ScrollArea {Size=new Size(Width,Math.Min(240,Items.Count*42+8)),BackColor=UI.Paper,Padding=new Padding(4)};
