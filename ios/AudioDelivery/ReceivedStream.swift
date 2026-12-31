@@ -2,12 +2,26 @@ import Foundation
 import CryptoKit
 import CommonCrypto
 
+/// Counts belong to one authenticated stream. FEC is a subset of received.
+struct StreamStats: Equatable {
+    var received = 0
+    var recovered = 0
+    var jitterMs = 0
+    var maxGapMs = 0
+    var lastSignal: TimeInterval?
+}
+
 /// One negotiated stream. Packet formats match SecureLink, PacketRepair and PcAudioLink.
 final class ReceivedStream {
     let host: String
     let transcript: String
     private(set) var lastSeen: TimeInterval
     private(set) var lastAudio: TimeInterval?
+    private(set) var stats = StreamStats()
+    private static let silence = Data(count: 960)
+    private var lastArrival: TimeInterval?
+    private var lastSent: UInt64 = 0
+    private var jitter: Double = 0
 
     private let encryptionKey: Data
     private let signingKey: SymmetricKey
@@ -96,12 +110,34 @@ final class ReceivedStream {
         return body
     }
 
-    private func acceptAudio(_ packet: Data, number n: Int, now: TimeInterval,
+    private func acceptAudio(_ packet: Data, number n: Int, now: TimeInterval, recovered: Bool = false,
                              reply: (Data) -> Void, deliver: (Int, Data) -> Void) -> Bool {
         let slot = n % Self.history
         guard n < Int(Int32.max), highest - n < Self.history, received[slot] != n,
               word(packet, 0) == 0x41443250, verify(packet), let pcm = decrypt(packet, number: n) else {
             return false
+        }
+        stats.received += 1
+        if pcm != Self.silence { stats.lastSignal = now }
+        if recovered {
+            stats.recovered += 1
+        } else if n > highest {
+            // Compare intervals, never absolute clocks. Recovered and out-of-order
+            // data do not describe the original sender's network jitter.
+            let sent = packet.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                UInt64(bigEndian: bytes.loadUnaligned(fromByteOffset: 4, as: UInt64.self))
+            }
+            if let lastArrival {
+                let gap = max(0, now - lastArrival) * 1000
+                stats.maxGapMs = max(stats.maxGapMs, Int(gap.rounded()))
+                if lastSent > 0 && sent >= lastSent {
+                    let delta = abs(gap - Double(sent - lastSent))
+                    jitter += (min(1000, delta) - jitter) / 16
+                    stats.jitterMs = Int(jitter.rounded())
+                }
+            }
+            lastSent = sent
+            lastArrival = now
         }
         received[slot] = n
         packets[slot] = packet
@@ -171,7 +207,7 @@ final class ReceivedStream {
             }
         }
         guard word(restored, 12) == n else { return }
-        _ = acceptAudio(restored, number: n, now: now, reply: reply, deliver: deliver)
+        _ = acceptAudio(restored, number: n, now: now, recovered: true, reply: reply, deliver: deliver)
     }
 
     /// Match the sender's 640 ms history. Never request more than twelve datagrams
@@ -180,7 +216,9 @@ final class ReceivedStream {
         guard firstMissing >= 0, firstMissing < highest, now >= requestAfter else { return }
         var base = -1
         var mask: UInt32 = 0
-        for n in firstMissing..<highest {
+        // The player bounds its queue to 64 packets. Prioritise holes it can
+        // still fill instead of spending the retransmit budget on stale data.
+        for n in max(firstMissing, highest - 63)..<highest {
             if base >= 0 && n - base >= 32 { break }
             let slot = n % Self.history
             if received[slot] == n { continue }

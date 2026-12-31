@@ -76,6 +76,8 @@ private func testStream() {
     precondition(replies.contains(signed(Data([78, 0, 0, 0, 3, 0, 0, 1, 255]), key)))
     send(audio(20, key))
     precondition(frames[16] != nil)
+    precondition(stream.stats.recovered == 2 && stream.stats.received == frames.count)
+    precondition(stream.stats.lastSignal != nil)
     send(audio(150, key))
     precondition(!send(audio(19, key)))
     precondition(send(audio(149, key)))
@@ -151,9 +153,70 @@ private struct TestSender {
     }
 }
 
+private func testUpgrade() throws {
+    let link = String(repeating: "a", count: 32)
+    let legacy = ReceiverPair(name: "Saved", host: "192.0.2.1", link: link, secret: Data(count: 32))
+    var book = try SenderLibrary.decode(JSONEncoder().encode(legacy))
+    precondition(book.active?.link == link && book.active?.receiverID == nil)
+    var first = legacy
+    first.host = "192.0.2.2"
+    first.receiverID = String(repeating: "b", count: 32)
+    book.remember(first)
+    let second = ReceiverPair(name: "Saved", host: "192.0.2.3",
+                              link: String(repeating: "c", count: 32), secret: Data(count: 32),
+                              receiverID: String(repeating: "d", count: 32))
+    book.remember(second)
+    try book.select(link)
+    let updated = try SenderLibrary.decode(JSONEncoder().encode(book))
+    precondition(updated.pairs.count == 2 && updated.active?.host == "192.0.2.2")
+    book.remove(link)
+    precondition(book.active?.link == second.link)
+    let info = Data(("PC|nonce|" + second.receiverID! + "|U2F2ZWQ=").utf8)
+    precondition(NearbyReceiver.parse(info, nonce: "nonce", host: second.host)?.name == second.name)
+    precondition(NearbyReceiver.parse(info, nonce: "other", host: second.host) == nil)
+    print("PASS: upgrade, receiver selection, address change and discovery response")
+}
+
+private func testSender() throws {
+    let pair = ReceiverPair(name: "Speaker", host: "192.0.2.4",
+                            link: String(repeating: "e", count: 32), secret: randomKey(.bits256))
+    let tx = AudioLink(pair: pair, transcript: "roundtrip")
+    let rx = ReceivedStream(host: pair.host, key: pair.key, transcript: "roundtrip", now: 0)
+    let ping = tx.ping(at: 1)
+    var delivered: [Int: Data] = [:]
+    var replies: [Data] = []
+    func receive(_ data: Data, at time: TimeInterval) {
+        _ = rx.accept(data, now: time, reply: { replies.append($0) },
+                      deliver: { n, pcm in delivered[n] = pcm })
+    }
+    receive(ping, at: 1)
+    for reply in replies {
+        _ = tx.acknowledge(reply, at: 1.012) { _ in fatalError("Unexpected resend") }
+    }
+    precondition(tx.stats.protection && tx.stats.roundTripMs == 12)
+    let key = SymmetricKey(data: mac(pair.key, "mac|roundtrip"))
+    var packets: [Data] = []
+    for number in 0..<16 {
+        let time = 2 + Double(number) * 0.005
+        let packet = try tx.seal(Data(repeating: UInt8(number), count: 960), at: time)
+        packets.append(packet)
+        if !(4...7).contains(number) { receive(packet, at: time) }
+        if let extra = tx.protection(for: packet) { receive(extra, at: time) }
+    }
+    precondition(rx.stats.received == 16 && rx.stats.recovered == 4 && tx.stats.extra == 4)
+    precondition(delivered[5] == Data(repeating: 5, count: 960))
+    let retry = signed(Data([78, 0, 0, 0, 3, 0, 0, 0, 1]), key)
+    var repeated: [Data] = []
+    for _ in 0..<3 { _ = tx.acknowledge(retry, at: 2.1) { repeated.append($0) } }
+    precondition(repeated == [packets[3], packets[3]] && tx.stats.repeated == 2)
+    print("PASS: iPhone-to-iPhone audio, four consecutive losses, capped retries and RTT")
+}
+
 @main
 struct IOSReceiverTest {
     static func main() throws {
+        try testUpgrade()
+        try testSender()
         let hotspot = LocalLAN(name: "bridge100", ip: 0xac140a01, mask: 0xfffffff0)
         precondition(hotspot.address == "172.20.10.1")
         precondition(hotspot.accepts(0xac140a02) && hotspot.accepts(0xac140a0e))

@@ -198,6 +198,9 @@ final class ReceiverProtocol {
 
     init(storage: ReceiverStorage) { self.storage = storage }
 
+    var receiverID: String? { directory?.receiverID }
+    var streamStats: [String: StreamStats] { sessions.mapValues { $0.stats } }
+
     var sources: [ReceiverSource] {
         guard let pairs = directory?.pairs else { return [] }
         return pairs.map { source in

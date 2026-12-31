@@ -90,6 +90,11 @@ struct ReceiverState: Equatable {
     var issue = ""
     var audioIssue = ""
     var networkIssue = ""
+    var bonjourFailed = false
+    var streams: [String: StreamStats] = [:]
+    var playback: [String: PlaybackStats] = [:]
+    var outputMs = 0
+    var sampledAt: TimeInterval = 0
 }
 
 /// Session state, control packets and incoming audio always use one serial queue.
@@ -98,6 +103,9 @@ final class ReceiverService {
     private let queue = DispatchQueue(label: "local.audiodelivery.receive", qos: .userInitiated)
     private let server = ReceiverProtocol()
     private let mixer = PlaybackMixer()
+    private let advertisement = ReceiverAdvertisement()
+    private var observing = false
+    private var sampling = false
     private var sockets: [ReceiverSocket] = []
     private var monitor: NWPathMonitor?
     private var timer: DispatchSourceTimer?
@@ -109,6 +117,13 @@ final class ReceiverService {
     var onState: ((ReceiverState) -> Void)?
 
     init() {
+        advertisement.onFailure = { [weak self] failed in
+            self?.queue.async { [weak self] in
+                guard let self, self.state.enabled else { return }
+                self.state.bonjourFailed = failed
+                self.publish()
+            }
+        }
         server.onPCM = { [weak self] id, sequence, pcm in
             guard let self, self.state.enabled else { return }
             self.mixer.push(id: id, sequence: sequence, pcm: pcm, volume: self.levels[id] ?? 100)
@@ -171,8 +186,34 @@ final class ReceiverService {
     func foreground() {
         queue.async {
             guard self.state.enabled else { return }
+            self.mixer.foreground()
             self.server.tick(now: self.now)
             self.checkNetwork()
+        }
+    }
+
+    func observe(_ active: Bool) {
+        queue.async {
+            self.observing = active
+            if active { self.sample(force: true) }
+        }
+    }
+
+    private func sample(force: Bool = false) {
+        guard observing, state.enabled, !sampling,
+              force || now - state.sampledAt >= 1 else { return }
+        sampling = true
+        mixer.snapshot { [weak self] tracks, outputMs in
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                self.sampling = false
+                guard self.observing, self.state.enabled else { return }
+                self.state.streams = self.server.streamStats
+                self.state.playback = tracks
+                self.state.outputMs = outputMs
+                self.state.sampledAt = self.now
+                self.publish()
+            }
         }
     }
 
@@ -230,6 +271,7 @@ final class ReceiverService {
         clock.setEventHandler { [weak self] in
             guard let self, self.state.enabled else { return }
             self.server.tick(now: self.now)
+            self.sample()
             if self.now >= self.nextCheck { self.checkNetwork() }
             else { self.publish() }
         }
@@ -239,6 +281,12 @@ final class ReceiverService {
 
     private func stop() {
         state.enabled = false
+        advertisement.update(nil)
+        state.bonjourFailed = false
+        state.streams.removeAll()
+        state.playback.removeAll()
+        state.outputMs = 0
+        state.sampledAt = 0
         monitor?.cancel()
         monitor = nil
         timer?.cancel()
@@ -270,12 +318,14 @@ final class ReceiverService {
             } catch { if sockets.isEmpty { state.networkIssue = error.localizedDescription } }
         }
         if !sockets.isEmpty { state.networkIssue = "" }
+        advertisement.update(sockets.isEmpty ? nil : server.receiverID)
         nextCheck = now + (sockets.isEmpty ? 2 : 5)
         publish()
     }
 
     private func socketFailed(_ lan: LocalLAN) {
         sockets.removeAll { $0.lan == lan }
+        if sockets.isEmpty { advertisement.update(nil) }
         server.reset()
         nextCheck = now + 1
         state.networkIssue = "Восстанавливаем приём…"

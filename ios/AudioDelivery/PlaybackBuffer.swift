@@ -1,5 +1,11 @@
 import Foundation
 
+struct PlaybackStats: Equatable {
+    var bufferMs = 0
+    var skipped = 0
+    var stalls = 0
+}
+
 /// One independent timeline per sender. The mixer calls this on its worker queue,
 /// never from an audio render callback. Each packet holds 5 ms of 48 kHz stereo.
 final class PlaybackBuffer {
@@ -14,11 +20,32 @@ final class PlaybackBuffer {
     private var highest = -1
     private var next = 0
     private var priming = true
+    private var played = false
+    private var starved = false
+    private var skipped = 0
+    private var stalls = 0
+    private var adjustAt: TimeInterval = 0
     private var startedWaiting: TimeInterval = 0
     private var previous: Data?
     private var gain: Float = 0
     private(set) var lastArrival: TimeInterval = 0
     var volume: Int = 100
+    var stats: PlaybackStats {
+        PlaybackStats(bufferMs: packets.count * 5, skipped: skipped, stalls: stalls)
+    }
+
+    /// Keep the session's counters and sequence fence across changes of hardware.
+    func discardPending() {
+        packets.removeAll(keepingCapacity: true)
+        next = highest + 1
+        priming = true
+        played = false
+        starved = false
+        previous = nil
+        gain = 0
+        lead = Self.initialLead
+        adjustAt = 0
+    }
 
     func push(_ pcm: Data, sequence: Int, at now: TimeInterval) {
         guard pcm.count == Self.packetBytes, sequence >= next, sequence <= Int(Int32.max),
@@ -26,13 +53,17 @@ final class PlaybackBuffer {
         if highest >= 0 && now - lastArrival > 0.4 {
             // A stalled source shouldn't play old audio when the link comes back.
             guard sequence > highest else { return }
-            packets.removeAll(keepingCapacity: true)
-            next = highest + 1
-            lead = Self.initialLead
-            priming = true
-            previous = nil
-            gain = 0
+            discardPending()
         }
+        if starved {
+            // Count a run of empty render calls once, and only if a live
+            // source resumed. A stopped stream is not a buffer underrun.
+            stalls += 1
+            lead = min(40, lead + 4)
+            starved = false
+            adjustAt = 0
+        }
+        if adjustAt == 0 { adjustAt = now + 15 }
         if packets.isEmpty { startedWaiting = now }
         lastArrival = now
         highest = max(sequence, highest)
@@ -40,9 +71,12 @@ final class PlaybackBuffer {
         let first = priming ? (packets.keys.min() ?? sequence) : next
         if highest - first >= Self.maxSpan {
             // Jump forward instead of playing a backlog faster than real time.
-            next = highest - lead + 1
+            let resume = highest - lead + 1
+            if played { skipped += max(0, resume - next) }
+            next = resume
             packets = packets.filter { $0.key >= next }
             startedWaiting = now
+            adjustAt = now + 15
             priming = true
             previous = nil
             gain = 0
@@ -59,8 +93,10 @@ final class PlaybackBuffer {
     func mix(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, at now: TimeInterval) {
         if priming {
             guard ready(at: now), let first = packets.keys.min() else { return }
+            if played { skipped += max(0, first - next) }
             next = first
             priming = false
+            played = true
         }
         if packets.isEmpty {
             // We ran out of actual packets. Fade out once and wait for fresh data.
@@ -69,15 +105,29 @@ final class PlaybackBuffer {
             previous = nil
             gain = 0
             priming = true
-            lead = min(40, lead + 4)
+            starved = true
             return
         }
         let packet = packets.removeValue(forKey: next)
         next += 1
         defer { previous = packet }
         guard let packet else {
+            skipped += 1
+            adjustAt = now + 15
             bridge(previous, packets[next], left: left, right: right)
             return
+        }
+        if now >= adjustAt && packet == Self.silence {
+            // Retire excess latency only across contiguous digital silence.
+            // Keep at least 50 ms queued in addition to the player's 30 ms.
+            lead = max(Self.initialLead, lead - 4)
+            let extra = min(4, max(0, packets.count - (lead - 6)))
+            for _ in 0..<extra {
+                guard packets[next] == Self.silence else { break }
+                packets.removeValue(forKey: next)
+                next += 1
+            }
+            adjustAt = now + 2
         }
         // A short ramp suppresses clicks on initial playback, unmute and volume changes.
         let target = Float(max(0, min(100, volume))) / (100 * 32_768)

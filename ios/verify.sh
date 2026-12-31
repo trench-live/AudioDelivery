@@ -9,6 +9,6 @@ compiler=(xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library
 "${compiler[@]}" ios/AudioDelivery/PlaybackBuffer.swift tests/PlaybackBufferTest.swift \
     -o build/iphone/test-playback
 build/iphone/test-playback
-"${compiler[@]}" ios/AudioDelivery/{DeliveryClient,ReceiverProtocol,ReceivedStream}.swift \
+"${compiler[@]}" ios/AudioDelivery/{DeliveryClient,ReceiverProtocol,ReceivedStream,Bonjour,SenderLibrary,SenderRecovery}.swift \
     tests/IOSReceiverTest.swift -o build/iphone/test-receiver
 build/iphone/test-receiver
