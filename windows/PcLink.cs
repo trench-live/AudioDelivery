@@ -89,19 +89,60 @@ sealed class PcLink : IDisposable {
         }
         return result;
     }
+    // Use only canonical dotted decimal on a directly attached LAN. IPAddress.TryParse
+    // alone also accepts shorthand, hexadecimal and octal forms.
+    static IPAddress DirectPeer(string host) {
+        IPAddress peer;
+        if(!IPAddress.TryParse(host,out peer) || peer.AddressFamily!=AddressFamily.InterNetwork || peer.ToString()!=host)
+            throw new IOException("Введите IPv4-адрес приёмника.");
+        var ip=peer.GetAddressBytes();
+        if(ip[0]!=10 && !(ip[0]==172 && ip[1]>=16 && ip[1]<=31) &&
+            !(ip[0]==192 && ip[1]==168) && !(ip[0]==169 && ip[1]==254))
+            throw new IOException("Укажите локальный IP-адрес приёмника.");
+        bool onLink=false;
+        foreach(var nic in NetworkInterface.GetAllNetworkInterfaces()){
+            if(nic.OperationalStatus!=OperationalStatus.Up || nic.NetworkInterfaceType==NetworkInterfaceType.Loopback ||
+                    nic.NetworkInterfaceType==NetworkInterfaceType.Tunnel || nic.NetworkInterfaceType==NetworkInterfaceType.Ppp)continue;
+            foreach(var local in nic.GetIPProperties().UnicastAddresses){
+                if(local.Address.AddressFamily!=AddressFamily.InterNetwork || local.IPv4Mask==null)continue;
+                var mask=local.IPv4Mask.GetAddressBytes();
+                if(mask[0]==0)continue;
+                var own=local.Address.GetAddressBytes();
+                bool sameNetwork=true,network=true,broadcast=true;
+                for(int i=0;i<4;i++){
+                    if((own[i]&mask[i])!=(ip[i]&mask[i]))sameNetwork=false;
+                    if((ip[i]&~mask[i])!=0)network=false;
+                    if((ip[i]|mask[i])!=255)broadcast=false;
+                }
+                if(!sameNetwork)continue;
+                if(local.Address.Equals(peer) || (mask[3]<254 && (network || broadcast)))
+                    throw new IOException("Укажите IP-адрес другого устройства.");
+                onLink=true;
+            }
+        }
+        if(!onLink)throw new IOException("Подключите оба устройства к одной сети и проверьте IP-адрес.");
+        return peer;
+    }
     void Send(string message,IPAddress ip){if(cancelled())throw new OperationCanceledException();var b=Encoding.ASCII.GetBytes(message);udp.Send(b,b.Length,new IPEndPoint(ip,Receiver.Port));}
     string Read(out IPEndPoint source){if(cancelled())throw new OperationCanceledException();source=new IPEndPoint(IPAddress.Any,0);return Encoding.ASCII.GetString(udp.Receive(ref source));}
-    public Destination[] Discover(string self) {
+    public Destination[] Discover(string self,string host=null) {
+        var direct=host==null?null:DirectPeer(host);
+        var targets=direct==null?Broadcasts():new[]{direct};
         var found=new Dictionary<string,Destination>();
         string nonce=B(Receiver.RandomBytes(16));
         for(int attempt=0;attempt<3;attempt++){
-            foreach(var ip in Broadcasts())try{Send("NEAR|"+nonce,ip);}catch(SocketException){}
+            foreach(var ip in targets)try{Send("NEAR|"+nonce,ip);}catch(SocketException){}
             var watch=Stopwatch.StartNew();
             while(watch.ElapsedMilliseconds<600){
                 try{
                     IPEndPoint source;var f=Read(out source).Split('|');
-                    if(source.Port==Receiver.Port && f.Length==4 && f[0]=="PC" && f[1]==nonce && f[2]!=self && f[2].Length==32)
+                    if(direct!=null && !source.Address.Equals(direct))continue;
+                    Guid id;
+                    if(source.Port==Receiver.Port && f.Length==4 && f[0]=="PC" && f[1]==nonce && f[2]!=self &&
+                            Guid.TryParseExact(f[2],"N",out id) && f[3].Length>0 && f[3].Length<=160){
                         found[f[2]]=new Destination {Id=f[2],Name=Decode(f[3]),Host=source.Address.ToString()};
+                        if(direct!=null)return found.Values.ToArray();
+                    }
                 }catch(SocketException e){if(e.SocketErrorCode!=SocketError.TimedOut)throw;break;}
                 catch(FormatException){}
             }
@@ -147,7 +188,7 @@ sealed class PcLink : IDisposable {
         string prefix=d.Link+"|"+B(Receiver.RandomBytes(16))+"|"+mode+"|"+B(Encoding.UTF8.GetBytes(Environment.MachineName));
         string hello="H|"+prefix;
         hello+="|"+B(Receiver.Mac(d.Key,hello));
-        var targets=Broadcasts().ToList();
+        var targets=mode=="pair"?new List<IPAddress>():Broadcasts().ToList();
         IPAddress hint;if(IPAddress.TryParse(d.Host,out hint))targets.Insert(0,hint);
         for(int attempt=0;attempt<3;attempt++){
             foreach(var ip in targets)try{Send(hello,ip);}catch(SocketException){}
@@ -155,7 +196,8 @@ sealed class PcLink : IDisposable {
             while(watch.ElapsedMilliseconds<700){
                 IPEndPoint source;string reply;
                 try{reply=Read(out source);}catch(SocketException e){if(e.SocketErrorCode!=SocketError.TimedOut)throw;break;}
-                if(source.Port!=Receiver.Port || !reply.StartsWith("C|"+prefix+"|",StringComparison.Ordinal))continue;
+                if(source.Port!=Receiver.Port || (mode=="pair" && !source.Address.Equals(hint)) ||
+                        !reply.StartsWith("C|"+prefix+"|",StringComparison.Ordinal))continue;
                 var f=reply.Split('|');
                 if(f.Length!=7)continue;
                 string body=reply.Substring(0,reply.LastIndexOf('|'));

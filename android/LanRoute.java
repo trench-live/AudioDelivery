@@ -88,6 +88,27 @@ final class LanRoute {
         return false;
     }
 
+    // A typed address must be a single on-link host. Never resolve hostnames
+    // or send a directed discovery to our own address or a subnet broadcast.
+    InetAddress directPeer(String host) throws IOException {
+        if(!host.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}"))throw new IOException("Введите IPv4-адрес приёмника.");
+        InetAddress peer;
+        try{peer=InetAddresses.parseNumericAddress(host);}
+        catch(IllegalArgumentException e){throw new IOException("Проверьте IP-адрес приёмника.");}
+        if(!host.equals(peer.getHostAddress()) || !contains(peer) ||
+                !(peer.isSiteLocalAddress() || peer.isLinkLocalAddress()))
+            throw new IOException("Укажите локальный IP-адрес из вашей сети Wi-Fi.");
+        for(LinkAddress local:properties.getLinkAddresses()){
+            int prefix=local.getPrefixLength();
+            if(!(local.getAddress() instanceof Inet4Address) || prefix<=0)continue;
+            int mask=-1<<(32-prefix), ip=ipv4(peer);
+            if((ip&mask)!=(ipv4(local.getAddress())&mask))continue;
+            if(peer.equals(local.getAddress()) || (prefix<31 && ((ip&~mask)==0 || (ip&~mask)==~mask)))
+                throw new IOException("Укажите IP-адрес другого устройства.");
+        }
+        return peer;
+    }
+
     Set<InetAddress> targets(String hints) throws IOException {
         Set<InetAddress> addresses=new LinkedHashSet<>();
         for(RouteInfo route:properties.getRoutes()){

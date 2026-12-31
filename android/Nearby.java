@@ -42,21 +42,28 @@ final class Nearby implements AutoCloseable {
         return p;
     }
     String message(DatagramPacket p){return new String(p.getData(),0,p.getLength(),StandardCharsets.US_ASCII);}
-    List<Pc> discover() throws Exception {
+    List<Pc> discover(String host) throws Exception {
+        InetAddress direct=host==null?null:route.directPeer(host);
+        Set<InetAddress> targets=direct==null?broadcasts:Collections.singleton(direct);
         Map<String,Pc> pcs=new LinkedHashMap<>();
         String nonce=SecureLink.B64.encodeToString(random(16));
         for(int i=0;i<4 && pcs.isEmpty();i++){
-            for(InetAddress ip:broadcasts) try {SecureLink.send(socket,"NEAR|"+nonce,ip);}catch(IOException ignored){}
+            for(InetAddress ip:targets) try {SecureLink.send(socket,"NEAR|"+nonce,ip);}catch(IOException ignored){}
             long until=SystemClock.elapsedRealtime()+700;
             while(SystemClock.elapsedRealtime()<until){
                 DatagramPacket p=receive(until);if(p==null)break;
-                if(p.getPort()!=SecureLink.PORT || !route.contains(p.getAddress()))continue;
+                if(p.getPort()!=SecureLink.PORT || !route.contains(p.getAddress()) ||
+                        (direct!=null && !direct.equals(p.getAddress())))continue;
                 String[] f=message(p).split("\\|",-1);
                 if(f.length==4 && f[0].equals("PC") && f[1].equals(nonce) && f[2].matches("[a-f0-9]{32}"))
-                    try { pcs.put(f[2],new Pc(f,p.getAddress())); } catch(IllegalArgumentException ignored){}
+                    try {
+                        pcs.put(f[2],new Pc(f,p.getAddress()));
+                        if(direct!=null)break;
+                    } catch(IllegalArgumentException ignored){}
             }
         }
-        if(pcs.isEmpty())throw new IOException("Включите приём звука и подключите оба устройства к одной сети."+
+        if(pcs.isEmpty())throw new IOException((direct==null?"Включите приём звука и подключите оба устройства к одной сети.":
+            "Приёмник не ответил. Проверьте IP-адрес и включите приём звука.")+
             (LanRoute.vpnActive(manager)?" В настройках VPN проверьте доступ к локальной сети (Allow LAN).":""));
         return new ArrayList<>(pcs.values());
     }

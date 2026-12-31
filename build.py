@@ -17,8 +17,8 @@ targets.add_argument("--android-only", action="store_true")
 args = parser.parse_args()
 os.chdir(root)
 build = root / "build"
-dist = root / "dist" / "v2.9.2"
-classes = build / "v2.9.3-classes"
+dist = root / "dist" / "v2.9.4"
+classes = build / "v2.9.4-classes"
 for directory in (build, dist, classes):
     directory.mkdir(parents=True, exist_ok=True)
 
@@ -47,8 +47,6 @@ if not args.android_only:
         *Path("windows").resolve().glob("*.cs"))
 if args.windows_only:
     raise SystemExit(0)
-dist = root / "dist" / "v2.9.3"
-dist.mkdir(parents=True, exist_ok=True)
 jdk = Path(shutil.which("javac")).resolve().parent
 os.environ["JAVA_HOME"] = str(jdk.parent)
 os.environ["PATH"] = str(jdk) + os.pathsep + os.environ["PATH"]

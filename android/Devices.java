@@ -31,6 +31,12 @@ final class Devices {
         return name;
     }
     void select(String id) { prefs.edit().putString("selected",id).apply(); }
+    void rememberHost(String id,String host) {
+        JSONObject current=info(id);
+        if(!current.has("link") || host.equals(current.optString("hosts")))return;
+        try{current.put("hosts",host);}catch(JSONException impossible){throw new IllegalStateException(impossible);}
+        prefs.edit().putString("pc."+id,current.toString()).apply();
+    }
     static KeyStore store() throws Exception {
         KeyStore ks=KeyStore.getInstance("AndroidKeyStore"); ks.load(null); return ks;
     }
