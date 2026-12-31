@@ -130,6 +130,9 @@ final class ReceivedStream {
             if let lastArrival {
                 let gap = max(0, now - lastArrival) * 1000
                 stats.maxGapMs = max(stats.maxGapMs, Int(gap.rounded()))
+                // After a stall the player starts a fresh queue. Don't request
+                // an entire window of audio it has already discarded.
+                if gap > 400 { firstMissing = n }
                 if lastSent > 0 && sent >= lastSent {
                     let delta = abs(gap - Double(sent - lastSent))
                     jitter += (min(1000, delta) - jitter) / 16

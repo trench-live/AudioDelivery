@@ -2,88 +2,6 @@ import Foundation
 import Security
 import CryptoKit
 
-struct ReceiverSource: Identifiable, Equatable {
-    let id: String
-    let name: String
-    let volume: Int
-    let connected: Bool
-}
-
-struct ReceiverInvite: Identifiable, Equatable {
-    let id: String
-    let name: String
-    let code: String
-}
-
-private func newLinkID() -> String {
-    UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-}
-
-private struct PairedSource: Codable {
-    let id: String
-    let name: String
-    let secret: Data
-    var key: SymmetricKey { SymmetricKey(data: secret) }
-}
-
-private struct SourceDirectory: Codable {
-    let receiverID: String
-    var pairs: [PairedSource]
-}
-
-protocol ReceiverStorage {
-    func loadDirectory() throws -> Data?
-    func saveDirectory(_ data: Data) throws
-    func volume(_ id: String) -> Int
-    func setVolume(_ id: String, _ value: Int?)
-}
-
-/// One atomic record. This service is separate from the outgoing pairing in DeliveryClient.
-private struct KeychainReceiverStorage: ReceiverStorage {
-    private static var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "local.audiodelivery.incoming",
-         kSecAttrAccount as String: "sources"]
-    }
-
-    func loadDirectory() throws -> Data? {
-        var attributes = Self.query
-        attributes[kSecReturnData as String] = true
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(attributes as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let bytes = item as? Data else {
-            throw DeliveryError("Не удалось прочитать список источников. Разблокируйте iPhone и повторите попытку.")
-        }
-        return bytes
-    }
-
-    func saveDirectory(_ data: Data) throws {
-        let attributes: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
-        var status = SecItemUpdate(Self.query as CFDictionary, attributes as CFDictionary)
-        if status == errSecItemNotFound {
-            let item = Self.query.merging(attributes) { _, value in value }
-            status = SecItemAdd(item as CFDictionary, nil)
-        }
-        guard status == errSecSuccess else {
-            throw DeliveryError("Не удалось сохранить список источников в связке ключей.")
-        }
-    }
-
-    // Keep frequent slider changes off the Keychain.
-    func volume(_ id: String) -> Int {
-        let value = UserDefaults.standard.object(forKey: "incoming.volume." + id) as? Int ?? 100
-        return min(100, max(0, value))
-    }
-
-    func setVolume(_ id: String, _ value: Int?) {
-        UserDefaults.standard.set(value, forKey: "incoming.volume." + id)
-    }
-}
-
 /// A fresh ephemeral key for each JOIN. Generate it away from audio packets already in flight.
 private final class PairingKey {
     private let lock = NSLock()
@@ -129,6 +47,7 @@ private struct PairingOffer {
     var opened: String?
     var wait: Data?
     var approved = false
+    var replacing: String?
 
     init?(host: String, receiver: String, label: String, request: String,
           fields: [String], key: SecKey, now: TimeInterval) {
@@ -185,6 +104,8 @@ private struct SourceChallenge {
 final class ReceiverProtocol {
     var onPCM: ((String, Int, Data) -> Void)?
     var onEnd: ((String) -> Void)?
+    var onPairingChange: (() -> Void)?
+    var onPairingError: ((String) -> Void)?
     private(set) var invite: ReceiverInvite?
     private let storage: ReceiverStorage
     private var directory: SourceDirectory?
@@ -202,14 +123,7 @@ final class ReceiverProtocol {
     var streamStats: [String: StreamStats] { sessions.mapValues { $0.stats } }
 
     var sources: [ReceiverSource] {
-        guard let pairs = directory?.pairs else { return [] }
-        return pairs.map { source in
-            let session = sessions[source.id]
-            let duplicate = pairs.contains { $0.name == source.name && $0.id != source.id }
-            let name = duplicate ? source.name + " · " + source.id.prefix(4).uppercased() : source.name
-            return ReceiverSource(id: source.id, name: name, volume: storage.volume(source.id),
-                                  connected: session != nil)
-        }
+        directory?.displaySources(active: Set(sessions.keys), storage: storage) ?? []
     }
 
     func playing(at now: TimeInterval) -> Set<String> {
@@ -222,12 +136,10 @@ final class ReceiverProtocol {
     func load() throws {
         let saved: SourceDirectory
         if let bytes = try storage.loadDirectory() {
-            guard let decoded = try? PropertyListDecoder().decode(SourceDirectory.self, from: bytes),
-                  validID(decoded.receiverID),
-                  decoded.pairs.allSatisfy({ validID($0.id) && $0.secret.count == 32 }),
-                  Set(decoded.pairs.map(\.id)).count == decoded.pairs.count else {
+            guard let decoded = try? PropertyListDecoder().decode(SourceDirectory.self, from: bytes) else {
                 throw DeliveryError("Не удалось прочитать данные сопряжения источников.")
             }
+            try decoded.validate()
             saved = decoded
         } else {
             saved = SourceDirectory(receiverID: newLinkID(), pairs: [])
@@ -252,6 +164,7 @@ final class ReceiverProtocol {
 
     private func expireOffer(_ now: TimeInterval) {
         if let pending = offer, pending.expires <= now {
+            challenges[pending.id] = nil
             offer = nil
             invite = nil
         }
@@ -261,20 +174,44 @@ final class ReceiverProtocol {
         if sessions.removeValue(forKey: id) != nil { onEnd?(id) }
     }
 
-    func decide(id: String, allow: Bool, now: TimeInterval) throws {
+    func decide(id: String, allow: Bool, replacing: String? = nil, now: TimeInterval) throws {
         expireOffer(now)
-        guard invite?.id == id, let sender = offer?.source, var updated = directory else { return }
+        guard let invite, invite.id == id, let sender = offer?.source, let directory else { return }
         if allow {
-            updated.pairs.append(sender)
-            try storage.saveDirectory(PropertyListEncoder().encode(updated))
-            directory = updated
-            // Handle an OPEN retry if WAIT was lost before the user tapped "Allow".
+            if let replacing {
+                guard invite.replacements.contains(where: { $0.id == replacing }) else {
+                    throw DeliveryError("Выберите отключённый источник из списка.")
+                }
+                _ = try directory.replacementIndex(replacing, for: sender, active: Set(sessions.keys))
+            }
+            // Keep the offer in memory until the sender proves it is still here.
             offer?.approved = true
-            offer?.expires = now + 5
+            offer?.replacing = replacing
+            offer?.expires = now + 10
         } else {
             offer = nil
         }
-        invite = nil
+        self.invite = nil
+    }
+
+    private func commit(_ sender: PairedSource, replacing: String?) throws {
+        guard var updated = directory else { throw DeliveryError("Список источников недоступен.") }
+        if let replacing {
+            let index = try updated.replacementIndex(replacing, for: sender, active: Set(sessions.keys))
+            updated.pairs[index] = sender
+        } else {
+            updated.pairs.append(sender)
+        }
+        try updated.validate()
+        try storage.saveDirectory(PropertyListEncoder().encode(updated))
+        directory = updated
+        if let replacing {
+            storage.setVolume(sender.id, storage.volume(replacing))
+            storage.setVolume(replacing, nil)
+            challenges[replacing] = nil
+        }
+        offer = nil
+        onPairingChange?()
     }
 
     func forget(id: String) throws {
@@ -283,7 +220,11 @@ final class ReceiverProtocol {
         try storage.saveDirectory(PropertyListEncoder().encode(updated))
         directory = updated
         storage.setVolume(source.id, nil)
-        if offer?.id == id { offer = nil; invite = nil }
+        if offer?.id == id || offer?.replacing == id {
+            if let pending = offer { challenges[pending.id] = nil }
+            offer = nil
+            invite = nil
+        }
         challenges[id] = nil
         end(id)
     }
@@ -314,7 +255,6 @@ final class ReceiverProtocol {
         case "JOIN":
             guard fields.count == 4, fields[1] == stored.receiverID,
                   Data(base64Encoded: fields[2])?.count == 32 else { return }
-            if offer?.approved == true && offer?.request != text { offer = nil }
             if offer == nil {
                 // All senders retransmit JOIN until KEY arrives.
                 guard let key = keys.take() else { keys.prepare(); return }
@@ -327,13 +267,17 @@ final class ReceiverProtocol {
         case "OPEN":
             guard fields.count == 3, var pending = offer, pending.host == host, pending.id == fields[1] else { return }
             if pending.opened == nil {
-                guard let request = pending.open(fields[2], now: now) else { return }
+                guard var request = pending.open(fields[2], now: now) else { return }
+                request.replacements = stored.replacements(for: request.name, active: Set(sessions.keys), storage: storage)
                 offer = pending
                 invite = request
             }
             if pending.opened == fields[2], let wait = pending.wait { reply(wait) }
         case "H", "F":
-            guard fields.count == 6, let sender = stored.pairs.first(where: { $0.id == fields[1] }),
+            guard fields.count == 6 else { return }
+            let pending = offer.flatMap { $0.approved && $0.id == fields[1] && $0.host == host ? $0 : nil }
+            if pending != nil && (fields[0] == "H" ? fields[3] : fields[4]) != "pair" { return }
+            guard let sender = pending?.source ?? stored.pairs.first(where: { $0.id == fields[1] }),
                   authentic(fields[5], sender.key, fields.prefix(5).joined(separator: "|")) else { return }
             let id = sender.id
             if fields[0] == "H" {
@@ -354,6 +298,15 @@ final class ReceiverProtocol {
             } else {
                 guard let challenge = challenges[id], challenge.expires > now, challenge.host == host,
                       challenge.finish == fields.prefix(5).joined(separator: "|") else { return }
+                if let pending {
+                    do { try commit(sender, replacing: pending.replacing) }
+                    catch {
+                        challenges[id] = nil
+                        offer = nil
+                        onPairingError?(error.localizedDescription)
+                        return
+                    }
+                }
                 if fields[4] == "play" {
                     if challenge.finished {
                         guard sessions[id]?.transcript == challenge.transcript else { return }

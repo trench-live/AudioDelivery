@@ -21,6 +21,7 @@ final class SenderModel: ObservableObject {
     var receiver: String? { active?.name }
     @Published private(set) var digits = ""
     @Published private(set) var error: String?
+    @Published var renewal: NearbyReceiver?
     @Published var volume = UserDefaults.standard.object(forKey: "volume") as? Double ?? 100 {
         didSet {
             UserDefaults.standard.set(volume, forKey: "volume")
@@ -59,11 +60,11 @@ final class SenderModel: ObservableObject {
         client.start()
     }
 
-    func pair(host: String, id: String?) {
+    func pair(host: String, id: String?, renew: Bool = false) {
         guard phase == .idle else { return }
         error = nil
         phase = .finding
-        client.pair(host: host, id: id)
+        client.pair(host: host, id: id, renew: renew)
     }
 
     func select(_ link: String) {
@@ -108,6 +109,9 @@ final class SenderModel: ObservableObject {
             stats = SenderStats()
         case .metrics(let snapshot):
             stats = snapshot
+        case .renewalOffered(let device):
+            phase = .idle
+            renewal = device
         case .code(let value):
             digits = String(value.prefix(3)) + " " + String(value.suffix(3))
             phase = .verifying
@@ -203,6 +207,16 @@ private struct DeliveryView: View {
             DiagnosticsView(sender: model, receiver: input, receiving: showReceiver, accent: accent)
         }
         .onChange(of: model.selected) { _, _ in adding = false }
+        .alert("Сопрячь заново?", isPresented: Binding(
+            get: { model.renewal != nil }, set: { if !$0 { model.renewal = nil } }
+        ), presenting: model.renewal) { device in
+            Button("Сверить новый код") {
+                model.pair(host: device.host, id: device.id, renew: true)
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: { device in
+            Text("«\(device.name)» не подтвердил сохранённую связь. Если на приёмнике забыли этот iPhone, подключите его заново. Старая запись сохранится до подтверждения кода.")
+        }
         .alert("Новый адрес приёмника", isPresented: $editAddress) {
             TextField("IP-адрес", text: $newAddress).keyboardType(.numbersAndPunctuation)
             Button("Проверить") { model.changeAddress(newAddress) }

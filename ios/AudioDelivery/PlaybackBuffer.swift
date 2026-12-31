@@ -14,6 +14,7 @@ final class PlaybackBuffer {
     private static let silence = Data(count: packetBytes)
     private static let initialLead = 16
     private static let maxSpan = 64
+    private static let staleAfter: TimeInterval = 0.4
 
     private var packets: [Int: Data] = [:]
     private var lead = PlaybackBuffer.initialLead
@@ -50,10 +51,12 @@ final class PlaybackBuffer {
     func push(_ pcm: Data, sequence: Int, at now: TimeInterval) {
         guard pcm.count == Self.packetBytes, sequence >= next, sequence <= Int(Int32.max),
               sequence > highest - Self.maxSpan, packets[sequence] == nil else { return }
-        if highest >= 0 && now - lastArrival > 0.4 {
+        if highest >= 0 && now - lastArrival > Self.staleAfter {
             // A stalled source shouldn't play old audio when the link comes back.
             guard sequence > highest else { return }
             discardPending()
+            // Delayed repairs from the gap must not move the new start backwards.
+            next = sequence
         }
         if starved {
             // Count a run of empty render calls once, and only if a live
@@ -84,13 +87,19 @@ final class PlaybackBuffer {
     }
 
     func ready(at now: TimeInterval) -> Bool {
-        guard !packets.isEmpty else { return false }
+        guard !packets.isEmpty, now - lastArrival <= Self.staleAfter else { return false }
         // Bound startup for brief alerts shorter than the normal pre-roll.
         return !priming || packets.count >= lead || now - startedWaiting >= Double(lead) * 0.005
     }
 
     /// Add one packet into the current output slice. Never hold up other sources.
     func mix(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, at now: TimeInterval) {
+        // A second source can keep the engine running through a hardware pause.
+        // Expire only this source, even if it has stopped sending altogether.
+        if now - lastArrival > Self.staleAfter {
+            if !packets.isEmpty || previous != nil { discardPending() }
+            return
+        }
         if priming {
             guard ready(at: now), let first = packets.keys.min() else { return }
             if played { skipped += max(0, first - next) }
