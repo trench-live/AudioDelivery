@@ -9,6 +9,7 @@ enum DeliveryEvent {
     case ready([SavedReceiver], String?)
     case metrics(SenderStats)
     case code(String)
+    case renewalOffered(NearbyReceiver)
     case connecting
     case connected(SavedReceiver)
     case streaming
@@ -277,6 +278,8 @@ final class DeliveryClient {
     private var playing: ReceiverPair?
     private var directory = SenderLibrary()
     private var requiredID: String?
+    private var renewing = false
+    private var verifyingSaved: NearbyReceiver?
     private var monitor: NWPathMonitor?
     private var search: PeerSearch?
     private var nextSearch: TimeInterval = 0
@@ -337,11 +340,12 @@ final class DeliveryClient {
         }
     }
 
-    func pair(host: String, id: String?) {
+    func pair(host: String, id: String?, renew: Bool = false) {
         perform { client in
             client.directory = try SenderLibrary.load()
             client.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
             client.requiredID = id
+            client.renewing = renew && id != nil
             try client.open()
             client.startTimer()
         }
@@ -436,6 +440,8 @@ final class DeliveryClient {
         stopSearch()
         playing = nil
         requiredID = nil
+        renewing = false
+        verifyingSaved = nil
         hasConnected = false
         attemptedHosts.removeAll()
         nextSearch = 0
@@ -575,7 +581,10 @@ final class DeliveryClient {
             }
             if time >= session.nextProbe { transmit(session.ping(at: time)) }
         } else if time >= deadline {
-            if case .challenge(_, _, "pair")? = expected {
+            if let device = verifyingSaved, case .challenge(_, _, "pair")? = expected {
+                reset()
+                emit(.renewalOffered(device))
+            } else if case .challenge(_, _, "pair")? = expected {
                 fail("Сопряжение не подтверждено на приёмнике.")
             } else {
                 retry("Приёмник не ответил. Проверьте его IP, приём звука и доступ к локальной сети.")
@@ -643,8 +652,9 @@ final class DeliveryClient {
                 hello(pair, mode: "play", timeout: 2.5)
                 return
             }
-            if var known = directory.pairs.first(where: { $0.receiverID == fields[2] }) {
+            if !renewing, var known = directory.pairs.first(where: { $0.receiverID == fields[2] }) {
                 known.host = host
+                verifyingSaved = NearbyReceiver(id: fields[2], name: known.name, host: host)
                 hello(known, mode: "pair", timeout: 5)
                 return
             }

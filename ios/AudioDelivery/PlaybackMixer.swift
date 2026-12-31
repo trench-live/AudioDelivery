@@ -15,6 +15,8 @@ final class PlaybackMixer {
     private var observers: [NSObjectProtocol] = []
     private var configObserver: NSObjectProtocol?
     private var monitor: DispatchSourceTimer?
+    private var monitorGeneration = 0
+    private var acceptAfter: TimeInterval = 0
     private var interrupted = false
     private var ownsSession = false
     private var retryAt: TimeInterval = 0
@@ -30,7 +32,7 @@ final class PlaybackMixer {
         let arrival = now
         worker.async {
             defer { self.pending.signal() }
-            guard !self.interrupted, self.now - arrival < 0.3 else { return }
+            guard !self.interrupted, arrival >= self.acceptAfter, self.now - arrival < 0.3 else { return }
             let track: PlaybackBuffer
             if let active = self.tracks[id] {
                 track = active
@@ -98,10 +100,16 @@ final class PlaybackMixer {
     }
 
     private func beginMonitoring() {
+        // Removing a notification observer does not cancel work already queued
+        // on the mixer. An old interruption must not stop a new session.
+        let generation = monitorGeneration
         let timer = DispatchSource.makeTimerSource(queue: worker)
         timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100),
                        leeway: .milliseconds(10))
-        timer.setEventHandler { [weak self] in self?.checkOutput() }
+        timer.setEventHandler { [weak self] in
+            guard let self, self.monitorGeneration == generation else { return }
+            self.checkOutput()
+        }
         monitor = timer
         timer.resume()
 
@@ -110,11 +118,15 @@ final class PlaybackMixer {
                                             object: nil, queue: nil) { [weak self] note in
             guard let context = note.userInfo?[AVAudioSession.deactivationContextKey]
                     as? AVAudioSession.DeactivationContext, context.source == .system else { return }
+            let wasInterrupted = context.interruptionContext != nil
             self?.worker.async { [weak self] in
-                guard let self, self.ownsSession else { return }
-                self.interrupted = true
+                guard let self, self.monitorGeneration == generation, self.ownsSession else { return }
                 self.ownsSession = false
                 self.rebuild()
+                // A system deactivation without an interruption has no matching
+                // resume recommendation to wait for. Reopen on fresh audio.
+                guard wasInterrupted else { return }
+                self.interrupted = true
                 self.report("Воспроизведение приостановлено iOS.")
             }
         })
@@ -124,9 +136,10 @@ final class PlaybackMixer {
                     as? AVAudioSession.ResumptionContext else { return }
             let resume = context.recommendation == .shouldResume
             self?.worker.async { [weak self] in
-                guard let self, self.interrupted else { return }
+                guard let self, self.monitorGeneration == generation, self.interrupted else { return }
                 if resume {
                     self.interrupted = false
+                    self.acceptAfter = self.now
                     self.retryAt = 0
                     self.report("")
                 } else {
@@ -137,16 +150,14 @@ final class PlaybackMixer {
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification,
                                             object: nil, queue: nil) { [weak self] _ in
             self?.worker.async { [weak self] in
-                guard let self, let output = self.output else { return }
-                if output.routeID != AVAudioSession.sharedInstance().currentRoute.outputs.first?.uid {
-                    self.rebuild()
-                }
+                guard let self, self.monitorGeneration == generation, let output = self.output else { return }
+                if output.routeChanged { self.rebuild() }
             }
         })
         observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,
                                             object: nil, queue: nil) { [weak self] _ in
             self?.worker.async { [weak self] in
-                guard let self, self.monitor != nil else { return }
+                guard let self, self.monitorGeneration == generation else { return }
                 self.ownsSession = false
                 self.rebuild()
             }
@@ -163,8 +174,7 @@ final class PlaybackMixer {
             return
         }
         if let output {
-            if !output.engine.isRunning || time - lastRender > 0.5 ||
-                (checkRoute && output.routeID != AVAudioSession.sharedInstance().currentRoute.outputs.first?.uid) {
+            if !output.engine.isRunning || time - lastRender > 0.5 || (checkRoute && output.routeChanged) {
                 rebuild()
             }
         } else {
@@ -250,7 +260,9 @@ final class PlaybackMixer {
     private func rebuild() {
         detach()
         for track in tracks.values { track.discardPending() }
-        retryAt = now + 0.04
+        // Discard packets queued on the worker during a blocking hardware switch.
+        acceptAfter = now
+        retryAt = acceptAfter + 0.04
     }
 
     private func releaseSession() {
@@ -261,6 +273,7 @@ final class PlaybackMixer {
     }
 
     private func close(keepStats: Bool = false) {
+        monitorGeneration &+= 1
         monitor?.cancel()
         monitor = nil
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
@@ -282,7 +295,8 @@ final class PlaybackMixer {
     private final class Output {
         let engine = AVAudioEngine()
         let player = AVAudioPlayerNode()
-        let routeID = AVAudioSession.sharedInstance().currentRoute.outputs.first?.uid
+        private let routeID = AVAudioSession.sharedInstance().currentRoute.outputs.first?.uid
+        var routeChanged: Bool { routeID != AVAudioSession.sharedInstance().currentRoute.outputs.first?.uid }
         var buffers: [AVAudioPCMBuffer] = []
 
         init() throws {

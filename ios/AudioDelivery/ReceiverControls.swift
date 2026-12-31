@@ -112,10 +112,19 @@ struct ReceiverControls: View {
         .alert("Подключить источник?", isPresented: Binding(
             get: { state.invite != nil }, set: { _ in }
         ), presenting: state.invite) { invite in
-            Button("Подключить") { model.service.decide(invite.id, allow: true) }
+            Button(invite.replacements.isEmpty ? "Подключить" : "Добавить отдельно") {
+                model.service.decide(invite.id, allow: true)
+            }
+            ForEach(invite.replacements) { source in
+                Button("Заменить «\(source.name)»", role: .destructive) {
+                    model.service.decide(invite.id, allow: true, replacing: source.id)
+                }
+            }
             Button("Отклонить", role: .cancel) { model.service.decide(invite.id, allow: false) }
         } message: { invite in
-            Text("\(invite.name)\n\n\(invite.code.prefix(3)) \(invite.code.suffix(3))\n\nПроверьте, что цифры на обоих устройствах совпадают.")
+            let hint = invite.replacements.isEmpty ? "" :
+                "\n\nТакое имя уже есть. При замене старая связь перестанет работать, громкость сохранится."
+            Text("\(invite.name)\n\n\(invite.code.prefix(3)) \(invite.code.suffix(3))\n\nСверьте код на обоих устройствах.\(hint)")
         }
         if !state.sources.isEmpty {
             VStack(alignment: .leading, spacing: 12) {

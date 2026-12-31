@@ -106,6 +106,7 @@ final class ReceiverService {
     private let advertisement = ReceiverAdvertisement()
     private var observing = false
     private var sampling = false
+    private var sampleGeneration = 0
     private var sockets: [ReceiverSocket] = []
     private var monitor: NWPathMonitor?
     private var timer: DispatchSourceTimer?
@@ -117,6 +118,15 @@ final class ReceiverService {
     var onState: ((ReceiverState) -> Void)?
 
     init() {
+        server.onPairingChange = { [weak self] in
+            guard let self else { return }
+            self.reloadLevels()
+            self.publish()
+        }
+        server.onPairingError = { [weak self] message in
+            self?.state.issue = message
+            self?.publish()
+        }
         advertisement.onFailure = { [weak self] failed in
             self?.queue.async { [weak self] in
                 guard let self, self.state.enabled else { return }
@@ -152,11 +162,15 @@ final class ReceiverService {
     }
 
     private var levels: [String: Int] = [:]
+    private func reloadLevels() {
+        levels = Dictionary(uniqueKeysWithValues: server.sources.map { ($0.id, $0.volume) })
+    }
+
     private func load() throws {
         guard !loaded else { return }
         try server.load()
         loaded = true
-        for source in server.sources { levels[source.id] = source.volume }
+        reloadLevels()
     }
 
     func restore() {
@@ -203,9 +217,10 @@ final class ReceiverService {
         guard observing, state.enabled, !sampling,
               force || now - state.sampledAt >= 1 else { return }
         sampling = true
+        let generation = sampleGeneration
         mixer.snapshot { [weak self] tracks, outputMs in
             self?.queue.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.sampleGeneration == generation else { return }
                 self.sampling = false
                 guard self.observing, self.state.enabled else { return }
                 self.state.streams = self.server.streamStats
@@ -217,13 +232,12 @@ final class ReceiverService {
         }
     }
 
-    func decide(_ id: String, allow: Bool) {
+    func decide(_ id: String, allow: Bool, replacing: String? = nil) {
         queue.async {
             guard self.state.enabled, self.server.invite?.id == id else { return }
             self.state.issue = ""
             do {
-                try self.server.decide(id: id, allow: allow, now: self.now)
-                if allow { self.levels[id] = 100 }
+                try self.server.decide(id: id, allow: allow, replacing: replacing, now: self.now)
             } catch {
                 try? self.server.decide(id: id, allow: false, now: self.now)
                 self.state.issue = error.localizedDescription
@@ -279,20 +293,28 @@ final class ReceiverService {
         clock.resume()
     }
 
-    private func stop() {
-        state.enabled = false
-        advertisement.update(nil)
-        state.bonjourFailed = false
+    private func resetStreams() {
+        // A pending mixer snapshot belongs to the old sessions, even when the
+        // same devices reconnect before the next diagnostics refresh.
+        sampleGeneration &+= 1
+        sampling = false
+        server.reset()
         state.streams.removeAll()
         state.playback.removeAll()
         state.outputMs = 0
         state.sampledAt = 0
+    }
+
+    private func stop() {
+        state.enabled = false
+        advertisement.update(nil)
+        state.bonjourFailed = false
         monitor?.cancel()
         monitor = nil
         timer?.cancel()
         timer = nil
         sockets.removeAll()
-        server.reset()
+        resetStreams()
         mixer.stop()
         state.audioIssue = ""
         state.networkIssue = ""
@@ -302,9 +324,11 @@ final class ReceiverService {
     private func checkNetwork() {
         guard state.enabled else { return }
         let networks = LocalLAN.available()
-        let removed = sockets.contains { !networks.contains($0.lan) }
+        let hadSockets = !sockets.isEmpty
         sockets.removeAll { !networks.contains($0.lan) }
-        if removed { server.reset() }
+        // A hotspot and Wi-Fi can coexist. Losing one interface must not drop
+        // streams on the other. The usual heartbeat expires unreachable senders.
+        if hadSockets && sockets.isEmpty { resetStreams() }
         state.networkIssue = ""
         for lan in networks where !sockets.contains(where: { $0.lan == lan }) {
             do {
@@ -325,10 +349,12 @@ final class ReceiverService {
 
     private func socketFailed(_ lan: LocalLAN) {
         sockets.removeAll { $0.lan == lan }
-        if sockets.isEmpty { advertisement.update(nil) }
-        server.reset()
+        if sockets.isEmpty {
+            advertisement.update(nil)
+            resetStreams()
+            state.networkIssue = "Восстанавливаем приём…"
+        }
         nextCheck = now + 1
-        state.networkIssue = "Восстанавливаем приём…"
         publish()
     }
 

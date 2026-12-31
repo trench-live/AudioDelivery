@@ -4,9 +4,13 @@ import CryptoKit
 // macOS command-line test: no sockets, user preferences, Keychain entries or Apple account.
 private final class MemoryStorage: ReceiverStorage {
     var directory: Data?
+    var rejectWrite = false
     var levels: [String: Int] = [:]
     func loadDirectory() throws -> Data? { directory }
-    func saveDirectory(_ data: Data) throws { directory = data }
+    func saveDirectory(_ data: Data) throws {
+        if rejectWrite { throw DeliveryError("Simulated storage error") }
+        directory = data
+    }
     func volume(_ id: String) -> Int { levels[id] ?? 100 }
     func setVolume(_ id: String, _ value: Int?) { levels[id] = value }
 }
@@ -100,7 +104,8 @@ private struct TestSender {
         body + "|" + mac(key, body).base64EncodedString()
     }
 
-    func pair(_ receiver: ReceiverProtocol, allow: Bool = true) throws -> String {
+    func pair(_ receiver: ReceiverProtocol, allow: Bool = true, replacing: String? = nil,
+              complete: Bool = true, candidates: Set<String>? = nil) throws -> String {
         let nonce = randomKey(.bits128).base64EncodedString()
         let near = request(receiver, "NEAR|" + nonce)!.components(separatedBy: "|")
         precondition(near.count == 4 && near[0] == "PC" && near[1] == nonce && validID(near[2]))
@@ -127,17 +132,23 @@ private struct TestSender {
         precondition(receiver.invite?.code == String(format: "%06u", digits % 1_000_000))
         let hello = authenticated(["H", link, nonce, "pair", label].joined(separator: "|"))
         precondition(request(receiver, hello) == nil)
-        try receiver.decide(id: link, allow: allow, now: 1)
+        if let candidates {
+            precondition(Set(receiver.invite!.replacements.map(\.id)) == candidates)
+        }
+        let before = receiver.sources
+        try receiver.decide(id: link, allow: allow, replacing: replacing, now: 1)
+        precondition(before == receiver.sources)
         precondition(receiver.invite == nil)
-        if allow {
+        if allow && complete {
             _ = connect(receiver, link: link, mode: "pair")
-        } else {
+        } else if !allow {
             precondition(request(receiver, hello) == nil)
         }
         return link
     }
 
-    func connect(_ receiver: ReceiverProtocol, link: String, mode: String) -> SymmetricKey {
+    func connect(_ receiver: ReceiverProtocol, link: String, mode: String,
+                 shouldCommit: Bool = true) -> SymmetricKey {
         let nonce = randomKey(.bits128).base64EncodedString()
         let prefix = [link, nonce, mode, label].joined(separator: "|")
         let hello = authenticated("H|" + prefix)
@@ -148,9 +159,54 @@ private struct TestSender {
         precondition(challenge == authenticated("C|" + transcript))
         let finish = authenticated(["F", link, nonce, fields[5], mode].joined(separator: "|"))
         let ok = "OK|" + mac(key, "OK|" + transcript).base64EncodedString()
-        precondition(request(receiver, finish) == ok && request(receiver, finish) == ok)
+        let expected = shouldCommit ? ok : nil
+        precondition(request(receiver, finish) == expected && request(receiver, finish) == expected)
         return SymmetricKey(data: mac(key, "mac|" + transcript))
     }
+}
+
+private func testRenewal() throws {
+    let storage = MemoryStorage()
+    let receiver = ReceiverProtocol(storage: storage)
+    try receiver.load()
+    let first = TestSender(host: "192.0.2.10")
+    let second = TestSender(host: "192.0.2.11")
+    let replacement = TestSender(host: first.host)
+    let a = try first.pair(receiver, candidates: [])
+    try receiver.setVolume(id: a, percent: 42)
+    let b = try second.pair(receiver, candidates: [a])
+    _ = second.connect(receiver, link: b, mode: "play")
+    let original = receiver.sources
+    precondition(original.count == 2 && original[1].connected)
+    // Cancelled sender and late packets must not create a ghost or evict the previous pair.
+    let abandoned = try replacement.pair(receiver, replacing: a, complete: false, candidates: [a])
+    let nonce = randomKey(.bits128).base64EncodedString()
+    let play = replacement.authenticated("H|\(abandoned)|\(nonce)|play|\(replacement.label)")
+    precondition(replacement.request(receiver, play) == nil)
+    receiver.tick(now: 12)
+    precondition(receiver.sources.map(\.id) == [a,b])
+    let failed = try replacement.pair(receiver, replacing: a, complete: false, candidates: [a,b])
+    var errors = 0
+    receiver.onPairingError = { _ in errors += 1 }
+    storage.rejectWrite = true
+    _ = replacement.connect(receiver, link: failed, mode: "pair", shouldCommit: false)
+    storage.rejectWrite = false
+    precondition(errors == 1 && storage.levels[a] == 42)
+    // The old device may resume between confirmation and final handshake.
+    let race = try replacement.pair(receiver, replacing: a, complete: false)
+    _ = first.connect(receiver, link: a, mode: "play")
+    _ = replacement.connect(receiver, link: race, mode: "pair", shouldCommit: false)
+    precondition(errors == 2 && receiver.sources.first?.connected == true)
+    receiver.tick(now: 12)
+    let renewed = try replacement.pair(receiver, replacing: a, candidates: [a,b])
+    let restored = ReceiverProtocol(storage: storage)
+    try restored.load()
+    precondition(restored.sources.map(\.id) == [renewed,b])
+    precondition(restored.sources.map(\.volume) == [42,100] && storage.levels[a] == nil)
+    let old = first.authenticated("H|\(a)|\(nonce)|play|\(first.label)")
+    precondition(first.request(restored, old) == nil)
+    _ = second.connect(restored, link: b, mode: "play")
+    print("PASS: explicit replacement, same names, active device, cancelled handshake, storage failure, retry and volume")
 }
 
 private func testUpgrade() throws {
@@ -169,6 +225,11 @@ private func testUpgrade() throws {
     try book.select(link)
     let updated = try SenderLibrary.decode(JSONEncoder().encode(book))
     precondition(updated.pairs.count == 2 && updated.active?.host == "192.0.2.2")
+    var repaired = updated
+    let replacement = ReceiverPair(name: second.name, host: second.host,
+        link: String(repeating: "f", count: 32), secret: randomKey(.bits256), receiverID: second.receiverID)
+    repaired.remember(replacement)
+    precondition(repaired.pairs.map(\.link) == [link,replacement.link] && repaired.selected == replacement.link)
     book.remove(link)
     precondition(book.active?.link == second.link)
     let info = Data(("PC|nonce|" + second.receiverID! + "|U2F2ZWQ=").utf8)
@@ -216,6 +277,7 @@ private func testSender() throws {
 struct IOSReceiverTest {
     static func main() throws {
         try testUpgrade()
+        try testRenewal()
         try testSender()
         let hotspot = LocalLAN(name: "bridge100", ip: 0xac140a01, mask: 0xfffffff0)
         precondition(hotspot.address == "172.20.10.1")

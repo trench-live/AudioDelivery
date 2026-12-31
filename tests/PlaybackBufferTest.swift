@@ -77,10 +77,33 @@ struct PlaybackBufferTest {
         // Drain excess queued silence only. Never cut the nonzero packet after it.
         let d = PlaybackBuffer()
         let silence = packet(0, 0)
-        for i in 0..<16 { d.push(i < 2 ? silence : first, sequence: i, at: 5) }
-        _ = render([d], at: 21)
+        // Keep the source active throughout the 15 s stability window.
+        d.volume = 0
+        for i in 0..<3016 {
+            let time = 5 + Double(i) * 0.005
+            d.push((3000...3001).contains(i) ? silence : first, sequence: i, at: time)
+            if (15..<3015).contains(i) { _ = render([d], at: time) }
+        }
+        d.volume = 100
+        _ = render([d], at: 20.08)
         precondition(d.stats.bufferMs == 70 && d.stats.skipped == 0)
-        precondition(render([d], at: 21.01)[1] == 0.5)
+        precondition(render([d], at: 20.09)[1] == 0.5)
+
+        // A hardware pause can outlive one sender while another is still live.
+        let old = PlaybackBuffer(), fresh = PlaybackBuffer()
+        for i in 0..<16 {
+            old.push(first, sequence: i, at: 30)
+            fresh.push(second, sequence: i, at: 31)
+        }
+        precondition(!old.ready(at: 31))
+        let mixed = render([old, fresh], at: 31)
+        precondition(abs(mixed[1] - 0.25) < 0.0001 && abs(mixed[3] - 0.5) < 0.0001)
+        precondition(old.stats.bufferMs == 0)
+        old.push(first, sequence: 50, at: 31.01)
+        old.push(second, sequence: 49, at: 31.02) // stale repair from the previous window
+        precondition(old.stats.bufferMs == 5)
+        let resumed = render([old], at: 31.10)
+        precondition(abs(resumed[1] - 0.5) < 0.0001 && resumed[3] < 0 && old.stats.skipped == 0)
 
         var limiter = StereoLimiter()
         var left: [Float] = [2, -2, 0]
