@@ -76,25 +76,29 @@ struct ReceiverControls: View {
                 }
                 if !state.addresses.isEmpty {
                     Divider()
-                    Text("Адрес iPhone").font(.subheadline).foregroundStyle(.secondary)
-                    ForEach(state.addresses, id: \.self) { address in
-                        HStack {
-                            Text(verbatim: address)
-                                .font(.system(.title2, design: .rounded).weight(.semibold))
-                                .monospacedDigit().foregroundStyle(accent)
-                                .textSelection(.enabled).lineLimit(1).minimumScaleFactor(0.7)
-                            Spacer()
-                            ShareLink(item: address) {
-                                Image(systemName: "square.and.arrow.up")
-                                    .frame(width: 44, height: 36)
-                            }
-                            .accessibilityLabel("Поделиться адресом")
-                        }
-                    }
-                    if state.playing.isEmpty {
-                        Text("На отправителе добавьте устройство по этому адресу. Оставьте приложение открытым до начала воспроизведения.")
+                    if state.bonjourFailed {
+                        Text("Автопоиск недоступен. Подключитесь по IP-адресу.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    } else if state.playing.isEmpty {
+                        Text("Выберите этот iPhone на отправителе. Оставьте приложение открытым до начала воспроизведения.")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
+                    DisclosureGroup("Адрес iPhone") {
+                        ForEach(state.addresses, id: \.self) { address in
+                            HStack {
+                                Text(verbatim: address)
+                                    .font(.system(.title2, design: .rounded).weight(.semibold))
+                                    .monospacedDigit().foregroundStyle(accent)
+                                    .textSelection(.enabled).lineLimit(1).minimumScaleFactor(0.7)
+                                Spacer()
+                                ShareLink(item: address) {
+                                    Image(systemName: "square.and.arrow.up")
+                                        .frame(width: 44, height: 36)
+                                }
+                                .accessibilityLabel("Поделиться адресом")
+                            }
+                        }
+                    }.font(.subheadline)
                 }
             } else {
                 Text("Включите приём, чтобы слушать несколько устройств через iPhone или подключённую акустику.")

@@ -31,8 +31,13 @@ final class PlaybackMixer {
         worker.async {
             defer { self.pending.signal() }
             guard !self.interrupted, self.now - arrival < 0.3 else { return }
-            let track = self.tracks[id] ?? PlaybackBuffer()
-            self.tracks[id] = track
+            let track: PlaybackBuffer
+            if let active = self.tracks[id] {
+                track = active
+            } else {
+                track = PlaybackBuffer()
+                self.tracks[id] = track
+            }
             track.volume = volume
             track.push(pcm, sequence: sequence, at: arrival)
             if self.monitor == nil { self.beginMonitoring() }
@@ -44,10 +49,35 @@ final class PlaybackMixer {
         worker.async { self.tracks[id]?.volume = percent }
     }
 
+    /// Low-rate observation only. Never synchronously wait on audio from the UI or UDP queue.
+    func snapshot(_ receive: @escaping ([String: PlaybackStats], Int) -> Void) {
+        worker.async {
+            var outputMs = 0
+            if let graph = self.output, graph.engine.isRunning {
+                // Scheduled audio plus the downstream route estimate. Capture and
+                // transit are not measurable from the receiver's clock alone.
+                let latency = graph.player.outputPresentationLatency
+                outputMs = graph.buffers.count * 10
+                if latency.isFinite && latency > 0 && latency < 30 {
+                    outputMs += Int((latency * 1000).rounded())
+                }
+            }
+            receive(self.tracks.mapValues { $0.stats }, outputMs)
+        }
+    }
+
+    func foreground() {
+        worker.async {
+            guard self.monitor != nil, !self.interrupted else { return }
+            self.retryAt = 0
+            self.checkOutput(checkRoute: true)
+        }
+    }
+
     func remove(id: String) {
         worker.async {
             self.tracks.removeValue(forKey: id)
-            if self.tracks.isEmpty && !self.interrupted { self.close() }
+            if self.tracks.isEmpty { self.close() }
         }
     }
 
@@ -76,13 +106,33 @@ final class PlaybackMixer {
         timer.resume()
 
         let center = NotificationCenter.default
-        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification,
+        observers.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification,
                                             object: nil, queue: nil) { [weak self] note in
-            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-            let flags = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-            let resume = AVAudioSession.InterruptionOptions(rawValue: flags).contains(.shouldResume)
-            self?.worker.async { [weak self] in self?.interruption(type, resume: resume) }
+            guard let context = note.userInfo?[AVAudioSession.deactivationContextKey]
+                    as? AVAudioSession.DeactivationContext, context.source == .system else { return }
+            self?.worker.async { [weak self] in
+                guard let self, self.ownsSession else { return }
+                self.interrupted = true
+                self.ownsSession = false
+                self.rebuild()
+                self.report("Воспроизведение приостановлено iOS.")
+            }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.resumptionRecommendationNotification,
+                                            object: nil, queue: nil) { [weak self] note in
+            guard let context = note.userInfo?[AVAudioSession.resumptionContextKey]
+                    as? AVAudioSession.ResumptionContext else { return }
+            let resume = context.recommendation == .shouldResume
+            self?.worker.async { [weak self] in
+                guard let self, self.interrupted else { return }
+                if resume {
+                    self.interrupted = false
+                    self.retryAt = 0
+                    self.report("")
+                } else {
+                    self.report("Воспроизведение приостановлено. Выключите и включите приём.")
+                }
+            }
         })
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification,
                                             object: nil, queue: nil) { [weak self] _ in
@@ -103,33 +153,20 @@ final class PlaybackMixer {
         })
     }
 
-    private func interruption(_ type: AVAudioSession.InterruptionType, resume: Bool) {
-        guard monitor != nil else { return }
-        if type == .began {
-            guard ownsSession else { return }
-            interrupted = true
-            ownsSession = false
-            rebuild()
-            report("Воспроизведение приостановлено iOS.")
-        } else if type == .ended && interrupted {
-            interrupted = !resume
-            if resume {
-                close()
-            } else {
-                report("Воспроизведение приостановлено. Выключите и включите приём.")
-            }
-        }
-    }
-
-    private func checkOutput() {
+    private func checkOutput(checkRoute: Bool = false) {
         guard !interrupted else { return }
         let time = now
-        tracks = tracks.filter { time - $0.value.lastArrival < 0.5 }
         // Only a live stream can hold the audio session. A receiver waiting
         // for guests should not interrupt other apps or play idle silence.
-        guard !tracks.isEmpty else { close(); return }
+        guard tracks.values.contains(where: { time - $0.lastArrival < 0.5 }) else {
+            close(keepStats: true)
+            return
+        }
         if let output {
-            if !output.engine.isRunning || time - lastRender > 0.5 { rebuild() }
+            if !output.engine.isRunning || time - lastRender > 0.5 ||
+                (checkRoute && output.routeID != AVAudioSession.sharedInstance().currentRoute.outputs.first?.uid) {
+                rebuild()
+            }
         } else {
             startIfReady()
         }
@@ -163,7 +200,7 @@ final class PlaybackMixer {
             }
             lastRender = now
             for index in graph.buffers.indices { submit(index, to: graph) }
-            graph.player.play()
+            try graph.player.playAudio()
             setRoute(session.currentRoute.outputs.first?.portName ?? "Аудиовыход iPhone")
             report("")
         } catch {
@@ -212,8 +249,8 @@ final class PlaybackMixer {
 
     private func rebuild() {
         detach()
-        tracks.removeAll()
-        retryAt = now + 0.08
+        for track in tracks.values { track.discardPending() }
+        retryAt = now + 0.04
     }
 
     private func releaseSession() {
@@ -223,7 +260,7 @@ final class PlaybackMixer {
         }
     }
 
-    private func close() {
+    private func close(keepStats: Bool = false) {
         monitor?.cancel()
         monitor = nil
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
@@ -231,7 +268,11 @@ final class PlaybackMixer {
         detach()
         releaseSession()
         interrupted = false
-        tracks.removeAll()
+        if keepStats {
+            for track in tracks.values { track.discardPending() }
+        } else {
+            tracks.removeAll()
+        }
         retryAt = 0
         report("")
     }
@@ -251,9 +292,13 @@ final class PlaybackMixer {
             else { throw PlaybackError.unavailable }
             // The main mixer handles sample-rate and channel conversion for each route.
             engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: format)
+            try engine.connectNode(player, to: engine.mainMixerNode, format: format)
             let capacity = AVAudioFrameCount(2 * PlaybackBuffer.frames)
-            for _ in 0..<4 {
+            // Leave two 10 ms blocks of headroom after a hardware render cycle.
+            // Short routes get an extra 10 ms for late packets and repairs.
+            let period = AVAudioSession.sharedInstance().ioBufferDuration
+            let count = min(6, max(3, Int((period * 100).rounded(.up)) + 2))
+            for _ in 0..<count {
                 guard let block = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity)
                 else { throw PlaybackError.unavailable }
                 block.frameLength = capacity

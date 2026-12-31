@@ -34,8 +34,11 @@ struct PlaybackBufferTest {
         // packet blends its neighbours, in the same left/right order.
         a.push(second, sequence: 10, at: 2.11)
         a.push(second, sequence: 12, at: 2.11)
+        precondition(a.stats.bufferMs == 5 && a.stats.skipped == 0)
         precondition(render([a], at: 2.12) == [0.5, 0.25, -0.25, 0.5])
         precondition(render([a], at: 2.13) == [0.25, 0.25, 0.5, 0.5])
+        a.push(second, sequence: 11, at: 2.13)
+        precondition(a.stats == PlaybackStats(bufferMs: 0, skipped: 1, stalls: 0))
 
         b.volume = 50
         for i in (0..<16).reversed() {
@@ -56,6 +59,28 @@ struct PlaybackBufferTest {
         precondition(abs(afterJump[1] - 0.25) < 0.0001 && afterJump[3] < 0)
         precondition(render([b], at: 2.32)[1] == 0)
         precondition(render([b], at: 2.33) == [0, 0, 0, 0])
+
+        // Empty callbacks do not repeatedly count one stall or manufacture packet loss.
+        let c = PlaybackBuffer()
+        c.push(first, sequence: 20, at: 3)
+        _ = render([c], at: 3.1)
+        for _ in 0..<4 { _ = render([c], at: 3.12) }
+        precondition(c.stats == PlaybackStats())
+        c.push(second, sequence: 23, at: 3.15)
+        _ = render([c], at: 3.26)
+        precondition(c.stats == PlaybackStats(bufferMs: 0, skipped: 2, stalls: 1))
+        c.push(first, sequence: 24, at: 3.27)
+        c.discardPending()
+        c.push(first, sequence: 24, at: 3.28)
+        precondition(c.stats == PlaybackStats(bufferMs: 0, skipped: 2, stalls: 1))
+
+        // Drain excess queued silence only. Never cut the nonzero packet after it.
+        let d = PlaybackBuffer()
+        let silence = packet(0, 0)
+        for i in 0..<16 { d.push(i < 2 ? silence : first, sequence: i, at: 5) }
+        _ = render([d], at: 21)
+        precondition(d.stats.bufferMs == 70 && d.stats.skipped == 0)
+        precondition(render([d], at: 21.01)[1] == 0.5)
 
         var limiter = StereoLimiter()
         var left: [Float] = [2, -2, 0]
