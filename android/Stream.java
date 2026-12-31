@@ -48,7 +48,7 @@ public class Stream extends Service {
         if(ReceiveService.current!=null || intent==null || !intent.hasExtra("grant")){stopSelf();return START_NOT_STICKY;}
         volumePercent=getSharedPreferences("audio",0).getInt("volume",100);
         sentFrames=captureResets=captureErrors=networkErrors=reconnects=lastAckAge=0;
-        Events.add(this,"Android 2.9.4 · начало трансляции");
+        Events.add(this,"Android 2.9.5 · начало трансляции");
         status="Подключение…";startForeground(1,notification());getSystemService(NotificationManager.class).cancel(2);
         try {
             projection=getSystemService(MediaProjectionManager.class).getMediaProjection(Activity.RESULT_OK,intent.getParcelableExtra("grant"));
@@ -64,8 +64,9 @@ public class Stream extends Service {
             };
             manager.registerNetworkCallback(new NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(),networks);
             active=true;
-            Devices devices=new Devices(this);org.json.JSONObject pc=devices.info(devices.selected());
-            new Thread(()->connect(pc),"Connection").start();
+            Devices devices=new Devices(this);String receiverId=devices.selected();
+            org.json.JSONObject pc=devices.info(receiverId);
+            new Thread(()->connect(receiverId,pc),"Connection").start();
             new Thread(this::receive,"Connection replies").start();
             new Thread(this::capture,"Audio sender").start();
         }catch(Exception e){Events.add(this,"Ошибка запуска: "+e.getClass().getSimpleName());stopSelf();}
@@ -77,7 +78,7 @@ public class Stream extends Service {
         if(awake!=null && awake.isHeld())awake.release();
         synchronized(signal){signal.notifyAll();}
     }
-    private void connect(org.json.JSONObject pc){
+    private void connect(String receiverId,org.json.JSONObject pc){
         String hints=pc.optString("hosts");int failures=0;long report=0;
         while(!closed){
             long tick=SystemClock.elapsedRealtime();
@@ -89,11 +90,17 @@ public class Stream extends Service {
                     state(failures==0?"Подключение…":"Восстанавливаем связь…");
                     int epoch=generation;
                     String id=pc.getString("link");
-                    SecureLink link=SecureLink.connect(this,id,hints,new Devices(this).key(id),"play");
+                    SecureLink link=SecureLink.connect(this,id,hints,new Devices(this).key(id),"play",receiverId);
                     Transport next=new Transport(link);
                     synchronized(this){if(closed || epoch!=generation){next.socket.close();continue;}transport=next;reconnects++;awake.acquire(15000);}
                     synchronized(signal){signal.notifyAll();}
-                    hints=link.peer.getHostAddress()+","+pc.optString("hosts");failures=0;
+                    String verifiedHost=link.peer.getHostAddress();
+                    hints=verifiedHost+","+pc.optString("hosts");failures=0;
+                    main.post(()->{
+                        if(closed || transport!=next)return;
+                        Devices saved=new Devices(this);
+                        if(id.equals(saved.info(receiverId).optString("link")))saved.rememberHost(receiverId,verifiedHost);
+                    });
                     state("Проверяем соединение…");
                 }catch(Exception e){
                     if(closed)return;

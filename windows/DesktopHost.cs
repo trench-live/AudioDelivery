@@ -10,6 +10,7 @@ sealed class DesktopHost : IDisposable {
     readonly Form window;
     readonly Receiver receiver;
     readonly NotifyIcon tray;
+    readonly Bonjour.Publisher publisher;
     readonly EventWaitHandle reopen;
     volatile bool disposed;
     bool exiting;
@@ -17,17 +18,25 @@ sealed class DesktopHost : IDisposable {
     readonly System.Windows.Forms.Timer notices=new System.Windows.Forms.Timer {Interval=1500};
     public DesktopHost(Form window,Receiver receiver,EventWaitHandle reopen){
         this.window=window;this.receiver=receiver;this.reopen=reopen;
+        publisher=new Bonjour.Publisher(receiver.PcId);
         var menu=new ContextMenuStrip {Renderer=new MenuStyle(),ShowImageMargin=false,Font=new Font("Segoe UI",10),ForeColor=UI.Ink};
         menu.Items.Add("Открыть AudioDelivery",null,(s,e)=>Open());
         menu.Items.Add("Выйти",null,(s,e)=>{exiting=true;window.Close();});
         tray=new NotifyIcon {Icon=UI.Icon,Text="AudioDelivery",ContextMenuStrip=menu,Visible=true};
         tray.DoubleClick+=(s,e)=>Open();tray.BalloonTipClicked+=(s,e)=>Open();
-        notices.Tick+=(s,e)=>{string next=receiver.Digits;if(next!=null && next!=request && !window.Visible)tray.ShowBalloonTip(5000,"Запрос подключения","Откройте AudioDelivery, чтобы сверить код и подключить устройство.",ToolTipIcon.Info);request=next;};notices.Start();
+        notices.Tick+=(s,e)=>{
+            publisher.Refresh(receiver.Discoverable);
+            string next=receiver.Digits;
+            if(next!=null && next!=request && !window.Visible)
+                tray.ShowBalloonTip(5000,"Запрос подключения","Откройте AudioDelivery, чтобы сверить код и подключить устройство.",ToolTipIcon.Info);
+            request=next;
+        };notices.Start();
         window.FormClosing+=(s,e)=>{
             if(!exiting && e.CloseReason==CloseReason.UserClosing){e.Cancel=true;window.Hide();}
         };
         SystemEvents.PowerModeChanged+=PowerChanged;
         window.Shown+=(s,e)=>{
+            publisher.Refresh(receiver.Discoverable);
             if(Array.IndexOf(Environment.GetCommandLineArgs(),"--background")>=0)window.Hide();
             new Thread(()=>{
                 while(!disposed){if(!reopen.WaitOne(1000))continue;if(disposed)return;
@@ -54,5 +63,5 @@ sealed class DesktopHost : IDisposable {
         }
     }
 
-    public void Dispose(){disposed=true;notices.Dispose();SystemEvents.PowerModeChanged-=PowerChanged;tray.Visible=false;tray.ContextMenuStrip.Dispose();tray.Dispose();}
+    public void Dispose(){disposed=true;notices.Dispose();publisher.Dispose();SystemEvents.PowerModeChanged-=PowerChanged;tray.Visible=false;tray.ContextMenuStrip.Dispose();tray.Dispose();}
 }

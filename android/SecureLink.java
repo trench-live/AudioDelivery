@@ -120,22 +120,29 @@ final class SecureLink {
         byte[] b=body.getBytes(StandardCharsets.US_ASCII);s.send(new DatagramPacket(b,b.length,ip,PORT));
     }
     static SecureLink connect(Context ctx,String link,String hints,SecretKey key,String mode) throws Exception {
+        return connect(ctx,link,hints,key,mode,null);
+    }
+    static SecureLink connect(Context ctx,String link,String hints,SecretKey key,String mode,String receiverId) throws Exception {
         LanRoute route=new LanRoute(ctx.getSystemService(ConnectivityManager.class));
         byte[] nonce=new byte[16]; new SecureRandom().nextBytes(nonce);
         String name=Build.MODEL.substring(0,Math.min(40,Build.MODEL.length()));
         String prefix=link+"|"+B64.encodeToString(nonce)+"|"+mode+"|"+B64.encodeToString(name.getBytes(StandardCharsets.UTF_8));
         String hello="H|"+prefix;
         hello+="|"+B64.encodeToString(mac(key,hello));
-        try(DatagramSocket s=route.open()) {
+        try(DatagramSocket s=route.open();
+            Bonjour.Search search=receiverId==null?null:new Bonjour.Search(ctx,route,receiverId)) {
             s.setBroadcast(true);
             Set<InetAddress> hosts=route.targets(hints);
-            for(InetAddress ip:hosts) try { send(s,hello,ip); } catch(IOException ignored) { }
-            byte[] b=new byte[600]; long until=SystemClock.elapsedRealtime()+2400; long resend=0; String finishMessage=null;
+            byte[] b=new byte[600]; long start=SystemClock.elapsedRealtime(),until=start+2400,resend=0; String finishMessage=null;
             String challenge=null,expected=null; InetAddress server=null;
             while(SystemClock.elapsedRealtime()<until) {
+                if(search!=null && server==null && SystemClock.elapsedRealtime()-start>=250)search.start();
                 if(SystemClock.elapsedRealtime()>=resend) {
                     if(finishMessage!=null)send(s,finishMessage,server);
-                    else for(InetAddress ip:hosts)try{send(s,hello,ip);}catch(IOException ignored){}
+                    else {
+                        if(search!=null)search.addTo(hosts);
+                        for(InetAddress ip:hosts)try{send(s,hello,ip);}catch(IOException ignored){}
+                    }
                     resend=SystemClock.elapsedRealtime()+350;
                 }
                 s.setSoTimeout(250);

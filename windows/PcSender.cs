@@ -7,13 +7,16 @@ using System.Diagnostics;
 sealed class PcSender : IDisposable {
     readonly Destination target;
     readonly Receiver local;
+    readonly Action saveAddress;
     Thread thread;
     volatile bool stopping;
     public volatile string Status="Подключение…";
     public volatile bool Connected;
     public volatile string Details="";
     public bool Running {get{return thread!=null && thread.IsAlive;}}
-    public PcSender(Destination destination,Receiver receiver){target=destination;local=receiver;}
+    public PcSender(Destination destination,Receiver receiver,Action saveAddress){
+        target=destination;local=receiver;this.saveAddress=saveAddress;
+    }
     public void Start(){
         local.SetSending(true);
         thread=new Thread(Run){IsBackground=true};thread.Start();
@@ -29,8 +32,10 @@ sealed class PcSender : IDisposable {
     void Stream(){
         Connected=false;Details="";Status="Подключение к "+target.Name+"…";
         string transcript;
+        var oldAddress=target.Host;
         using(var link=new PcLink(()=>stopping))transcript=link.Connect(target,"play");
         if(stopping)return;
+        if(target.Host!=oldAddress)saveAddress();
         using(var socket=new UdpClient())
         using(var capture=new SystemCapture())
         using(var audio=new PcAudioLink(target.Key,transcript)){

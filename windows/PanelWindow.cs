@@ -105,7 +105,7 @@ sealed class PanelWindow : UiWindow {
         transmit.Click+=(s,e)=>{
             if(sender!=null){StopSending();return;}
             var d=target.SelectedItem as Destination;if(d==null)return;
-            sender=new PcSender(d,receiver);sender.Start();transmit.Text="Остановить";
+            sender=new PcSender(d,receiver,destinations.SaveAddress);sender.Start();transmit.Text="Остановить";
         };
         var mainView=new Panel {Bounds=new Rectangle(0,180,480,528),BackColor=Paper};
         var mainControls=Controls.Cast<Control>().Where(c=>c.Top>=132).ToArray();

@@ -180,10 +180,7 @@ public class Main extends Activity {
             }).setPositiveButton("Добавить устройство",(d,w)->addReceiver()).setNegativeButton("Закрыть",null).show();
     }
     private void addReceiver(){
-        new android.app.AlertDialog.Builder(this).setTitle("Добавить приёмник")
-            .setItems(new String[]{"Найти в сети","По IP-адресу"},(d,i)->{
-                if(i==0)discover(null);else enterAddress("");
-            }).setNegativeButton("Отмена",null).show();
+        discover(null);
     }
     private void enterAddress(String previous){
         LinearLayout box=column();box.setPadding(dp(24),dp(8),dp(24),0);
@@ -193,16 +190,23 @@ public class Main extends Activity {
         address.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(15)});
         address.setText(previous);address.setSelection(previous.length());box.addView(address);
         new android.app.AlertDialog.Builder(this).setTitle("По IP-адресу")
-            .setMessage("Адрес указан на экране приёма iPhone.").setView(box)
+            .setMessage("Укажите адрес приёмника в этой сети.").setView(box)
             .setPositiveButton("Подключить",(d,w)->discover(address.getText().toString()))
             .setNegativeButton("Отмена",null).show();
     }
     private volatile int attempt;
     private android.app.AlertDialog progress;
     private void showProgress(String title,String message,int ticket) {
+        showProgress(title,message,ticket,false);
+    }
+    private void showProgress(String title,String message,int ticket,boolean offerAddress) {
         if(progress!=null)progress.dismiss();
-        progress=new android.app.AlertDialog.Builder(this).setTitle(title).setMessage(message)
-            .setNegativeButton("Отмена",(d,w)->finishAttempt(ticket)).create();
+        android.app.AlertDialog.Builder dialog=new android.app.AlertDialog.Builder(this).setTitle(title).setMessage(message)
+            .setNegativeButton("Отмена",(d,w)->finishAttempt(ticket));
+        if(offerAddress)dialog.setNeutralButton("По IP-адресу",(d,w)->{
+            finishAttempt(ticket);enterAddress("");
+        });
+        progress=dialog.create();
         progress.setOnCancelListener(d->finishAttempt(ticket));
         progress.show();
     }
@@ -217,19 +221,21 @@ public class Main extends Activity {
         runOnUiThread(()->{
             if(ticket!=attempt)return;
             finishAttempt(ticket);
-            new android.app.AlertDialog.Builder(this).setTitle("Подключение не завершено")
+            android.app.AlertDialog.Builder dialog=new android.app.AlertDialog.Builder(this).setTitle("Подключение не завершено")
                 .setMessage(e.getLocalizedMessage()).setPositiveButton(host==null?"Повторить":"Исправить адрес",
                     (d,w)->{if(host==null)addReceiver();else enterAddress(host);})
-                .setNegativeButton("Закрыть",null).show();
+                .setNegativeButton("Закрыть",null);
+            if(host==null)dialog.setNeutralButton("По IP-адресу",(d,w)->enterAddress(""));
+            dialog.show();
         });
     }
     private void error(Exception e){Toast.makeText(this,e.getLocalizedMessage(),Toast.LENGTH_LONG).show();}
     private void discover(String host) {
         int ticket=++attempt; pairing=true;updateComputer();
-        showProgress("Поиск приёмника","Ищем приёмник в вашей сети…",ticket);
+        showProgress("Поиск приёмника","Ищем приёмник в вашей сети…",ticket,host==null);
         new Thread(()->{
             try(Nearby nearby=new Nearby(this)){
-                java.util.List<Nearby.Pc> pcs=nearby.discover(host);
+                java.util.List<Nearby.Pc> pcs=nearby.discover(host,()->ticket!=attempt);
                 runOnUiThread(()->{
                     if(ticket!=attempt)return;
                     if(pcs.size()==1){pair(pcs.get(0),ticket);return;}
@@ -237,7 +243,9 @@ public class Main extends Activity {
                     String[] names=new String[pcs.size()];
                     for(int i=0;i<names.length;i++)names[i]=pcs.get(i).name;
                     progress=new android.app.AlertDialog.Builder(this).setTitle("Выберите приёмник")
-                        .setItems(names,(d,i)->pair(pcs.get(i),ticket)).setOnCancelListener(d->finishAttempt(ticket)).show();
+                        .setItems(names,(d,i)->pair(pcs.get(i),ticket))
+                        .setNeutralButton("По IP-адресу",(d,w)->{finishAttempt(ticket);enterAddress("");})
+                        .setOnCancelListener(d->finishAttempt(ticket)).show();
                 });
             }catch(Exception e){failed(ticket,e,host);}
         },"Find computers").start();
@@ -314,7 +322,7 @@ public class Main extends Activity {
                 new Thread(()->{try(java.io.OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
                     if(out==null)throw new java.io.IOException();
                     ReceiveService receiver=ReceiveService.current;
-                    out.write(("AudioDelivery 2.9.4 · Android\n"+(receiver==null?Stream.diagnostic():receiver.diagnostic())+"\n\n"+Events.read(this)).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.write(("AudioDelivery 2.9.5 · Android\n"+(receiver==null?Stream.diagnostic():receiver.diagnostic())+"\n\n"+Events.read(this)).getBytes(java.nio.charset.StandardCharsets.UTF_8));
                     runOnUiThread(()->Toast.makeText(this,"Журнал сохранён",Toast.LENGTH_SHORT).show());
                 }catch(Exception e){runOnUiThread(()->Toast.makeText(this,"Не удалось сохранить журнал",Toast.LENGTH_LONG).show());}},"Export log").start();
             }return;

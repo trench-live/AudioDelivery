@@ -28,6 +28,7 @@ sealed class Receiver : IDisposable {
     readonly string disabledFile;
     bool receiving;
     public bool Receiving {get {lock(this)return receiving;}}
+    public bool Discoverable {get {lock(this)return receiving && !sending && !closed && udp!=null;}}
     string IdleStatus {get {return sending?"Передача системного звука":receiving?"Ожидание телефона":"Приём выключен";}}
     long expires;
     volatile bool closed;
@@ -51,7 +52,7 @@ sealed class Receiver : IDisposable {
                     devices.Add(d.Id,d);
                 }
             }
-        }
+        } else Save(); // DNS-SD must keep the same public ID even before the first pairing.
         disabledFile=Path.Combine(Path.GetDirectoryName(file),"receive.disabled");
         receiving=!File.Exists(disabledFile);
         Status=IdleStatus;

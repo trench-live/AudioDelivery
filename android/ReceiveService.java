@@ -166,9 +166,10 @@ public class ReceiveService extends Service {
         }
     }
     private void listen()throws Exception{
-        try(DatagramSocket udp=new DatagramSocket(null)){
+        try(DatagramSocket udp=new DatagramSocket(null);Bonjour.Advertisement ad=new Bonjour.Advertisement(this)){
             socket=udp;if(closed)return;
             udp.setReceiveBufferSize(512*1024);udp.bind(new InetSocketAddress("0.0.0.0",SecureLink.PORT));udp.setSoTimeout(250);
+            ad.start(receiverId);
             status="Приём включён";updateNotice();Events.add(this,status);
             DatagramPacket p=new DatagramPacket(new byte[1500],1500);
             long maintenance=0;

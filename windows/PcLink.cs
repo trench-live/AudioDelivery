@@ -31,6 +31,14 @@ sealed class Destinations {
                 Items.Add(new Destination {Id=r.ReadString(),Name=r.ReadString(),Host=r.ReadString(),Link=r.ReadString(),Key=r.ReadBytes(32)});
     }
     public void Select(string id){Directory.CreateDirectory(Path.GetDirectoryName(selection));File.WriteAllText(selection,id);Selected=id;}
+    public void SaveAddress(){
+        // The user cannot edit the destination list while its sender is running.
+        // A failed preference write must not interrupt a verified audio session.
+        try{Save();}
+        catch(IOException){Diagnostics.Add("Не удалось сохранить новый адрес приёмника");}
+        catch(UnauthorizedAccessException){Diagnostics.Add("Нет доступа к настройкам приёмника");}
+        catch(CryptographicException){Diagnostics.Add("Не удалось сохранить сопряжения");}
+    }
     // Keep preferences separate so older versions can still read destinations.dat.
     string GainFile(Destination d){
         Guid id;
@@ -125,32 +133,59 @@ sealed class PcLink : IDisposable {
     }
     void Send(string message,IPAddress ip){if(cancelled())throw new OperationCanceledException();var b=Encoding.ASCII.GetBytes(message);udp.Send(b,b.Length,new IPEndPoint(ip,Receiver.Port));}
     string Read(out IPEndPoint source){if(cancelled())throw new OperationCanceledException();source=new IPEndPoint(IPAddress.Any,0);return Encoding.ASCII.GetString(udp.Receive(ref source));}
+    // Interleave discovery with the existing protocol instead of waiting for
+    // a separate DNS scan. Direct pairing never probes a second destination.
+    void Query(string text,IPAddress direct,string wanted,IPAddress hint,Func<IPEndPoint,string,bool> accept) {
+        var targets=direct==null?Broadcasts().ToList():new List<IPAddress>{direct};
+        if(hint!=null)targets.Insert(0,hint);
+        Action<IPAddress> send=ip=>{try{Send(text,ip);}catch(SocketException){}};
+        Bonjour.Browser browser=null;
+        try {
+            for(int attempt=0;attempt<3;attempt++){
+                if(attempt==0 && hint!=null)send(hint);
+                else foreach(var ip in targets)send(ip);
+                // Give a known address a head start. On a working network an
+                // ordinary connection needs no DNS query or additional socket.
+                if(browser==null && direct==null && (hint==null || attempt>0))
+                    browser=new Bonjour.Browser(wanted);
+                if(browser!=null && (attempt==0 || attempt==2 || hint!=null))browser.Ask();
+                var watch=Stopwatch.StartNew();
+                while(watch.ElapsedMilliseconds<600){
+                    if(cancelled())throw new OperationCanceledException();
+                    if(browser!=null)browser.Drain(ip=>{
+                        if(targets.Count<64 && !targets.Contains(ip)){targets.Add(ip);send(ip);}
+                    });
+                    IPEndPoint peer;
+                    string answer;
+                    try{
+                        if(!udp.Client.Poll(60000,SelectMode.SelectRead))continue;
+                        answer=Read(out peer);
+                    }catch(SocketException e){
+                        if(e.SocketErrorCode==SocketError.TimedOut || e.SocketErrorCode==SocketError.ConnectionReset)continue;
+                        throw;
+                    }
+                    if(peer.Port!=Receiver.Port || (direct!=null && !peer.Address.Equals(direct)))continue;
+                    if(accept(peer,answer))return;
+                }
+            }
+        }finally{if(browser!=null)browser.Dispose();}
+    }
     public Destination[] Discover(string self,string host=null) {
         var direct=host==null?null:DirectPeer(host);
-        var targets=direct==null?Broadcasts():new[]{direct};
         var found=new Dictionary<string,Destination>();
         string nonce=B(Receiver.RandomBytes(16));
-        for(int attempt=0;attempt<3;attempt++){
-            foreach(var ip in targets)try{Send("NEAR|"+nonce,ip);}catch(SocketException){}
-            var watch=Stopwatch.StartNew();
-            while(watch.ElapsedMilliseconds<600){
-                try{
-                    IPEndPoint source;var f=Read(out source).Split('|');
-                    if(direct!=null && !source.Address.Equals(direct))continue;
-                    Guid id;
-                    if(source.Port==Receiver.Port && f.Length==4 && f[0]=="PC" && f[1]==nonce && f[2]!=self &&
-                            Guid.TryParseExact(f[2],"N",out id) && f[3].Length>0 && f[3].Length<=160){
-                        found[f[2]]=new Destination {Id=f[2],Name=Decode(f[3]),Host=source.Address.ToString()};
-                        if(direct!=null)return found.Values.ToArray();
-                    }
-                }catch(SocketException e){if(e.SocketErrorCode!=SocketError.TimedOut)throw;break;}
-                catch(FormatException){}
-            }
-        }
+        Query("NEAR|"+nonce,direct,null,null,(source,reply)=>{
+            var f=reply.Split('|');
+            Guid id;
+            if(f.Length!=4 || f[0]!="PC" || f[1]!=nonce || f[2]==self ||
+                !Guid.TryParseExact(f[2],"N",out id) || f[3].Length==0 || f[3].Length>160)return false;
+            try{found[f[2]]=new Destination {Id=f[2],Name=Decode(f[3]),Host=source.Address.ToString()};}
+            catch(FormatException){return false;}
+            return direct!=null;
+        });
         return found.Values.ToArray();
     }
-    string Exchange(Destination d,string message,string prefix) {
-        var ip=IPAddress.Parse(d.Host);
+    string Exchange(IPAddress ip,string message,string prefix) {
         for(int i=0;i<4;i++){
             Send(message,ip);var watch=Stopwatch.StartNew();
             while(watch.ElapsedMilliseconds<700){
@@ -165,7 +200,8 @@ sealed class PcLink : IDisposable {
         string commitment;
         using(var h=SHA256.Create())commitment=B(h.ComputeHash(d.Key));
         string name=B(Encoding.UTF8.GetBytes(Environment.MachineName));
-        string offer=Exchange(d,"JOIN|"+d.Id+"|"+commitment+"|"+name,"KEY|"+d.Id+"|");
+        var peer=IPAddress.Parse(d.Host);
+        string offer=Exchange(peer,"JOIN|"+d.Id+"|"+commitment+"|"+name,"KEY|"+d.Id+"|");
         var f=offer.Split('|');
         if(f.Length!=9||Decode(f[2])!=d.Name||f[4]!=commitment||f[5]!=name||Convert.FromBase64String(f[6]).Length!=16)
             throw new IOException("Ответ приёмника изменился.");
@@ -178,7 +214,7 @@ sealed class PcLink : IDisposable {
             rsa.ImportParameters(new RSAParameters {Modulus=modulus,Exponent=exponent});
             encrypted=rsa.Encrypt(d.Key,true);
         }
-        string ack=Exchange(d,"OPEN|"+d.Link+"|"+B(encrypted),"WAIT|");
+        string ack=Exchange(peer,"OPEN|"+d.Link+"|"+B(encrypted),"WAIT|");
         if(ack!="WAIT|"+B(Receiver.Mac(d.Key,"wait|"+offer)))throw new IOException("Проверка приёмника не прошла.");
         var mac=Receiver.Mac(d.Key,"compare|"+offer);
         uint number=(uint)(mac[0]<<24|mac[1]<<16|mac[2]<<8|mac[3]);
@@ -188,28 +224,26 @@ sealed class PcLink : IDisposable {
         string prefix=d.Link+"|"+B(Receiver.RandomBytes(16))+"|"+mode+"|"+B(Encoding.UTF8.GetBytes(Environment.MachineName));
         string hello="H|"+prefix;
         hello+="|"+B(Receiver.Mac(d.Key,hello));
-        var targets=mode=="pair"?new List<IPAddress>():Broadcasts().ToList();
-        IPAddress hint;if(IPAddress.TryParse(d.Host,out hint))targets.Insert(0,hint);
-        for(int attempt=0;attempt<3;attempt++){
-            foreach(var ip in targets)try{Send(hello,ip);}catch(SocketException){}
-            var watch=Stopwatch.StartNew();
-            while(watch.ElapsedMilliseconds<700){
-                IPEndPoint source;string reply;
-                try{reply=Read(out source);}catch(SocketException e){if(e.SocketErrorCode!=SocketError.TimedOut)throw;break;}
-                if(source.Port!=Receiver.Port || (mode=="pair" && !source.Address.Equals(hint)) ||
-                        !reply.StartsWith("C|"+prefix+"|",StringComparison.Ordinal))continue;
-                var f=reply.Split('|');
-                if(f.Length!=7)continue;
-                string body=reply.Substring(0,reply.LastIndexOf('|'));
-                if(f[6]!=B(Receiver.Mac(d.Key,body)))continue;
-                d.Host=source.Address.ToString();
-                string transcript=body.Substring(2);
-                string finish="F|"+d.Link+"|"+f[2]+"|"+f[5]+"|"+mode;
-                finish+="|"+B(Receiver.Mac(d.Key,finish));
-                string expected="OK|"+B(Receiver.Mac(d.Key,"OK|"+transcript));
-                if(Exchange(d,finish,expected)==expected)return transcript;
-            }
-        }
-        throw new IOException("Приёмник недоступен или доступ отозван.");
+        IPAddress direct=mode=="pair"?IPAddress.Parse(d.Host):null;
+        IPAddress hint=null;
+        if(direct==null)try{hint=DirectPeer(d.Host);}catch(IOException){}
+        string connected=null;
+        Query(hello,direct,d.Id,hint,(source,reply)=>{
+            if(!reply.StartsWith("C|"+prefix+"|",StringComparison.Ordinal))return false;
+            var f=reply.Split('|');
+            if(f.Length!=7)return false;
+            string body=reply.Substring(0,reply.LastIndexOf('|'));
+            if(f[6]!=B(Receiver.Mac(d.Key,body)))return false;
+            string transcript=body.Substring(2);
+            string finish="F|"+d.Link+"|"+f[2]+"|"+f[5]+"|"+mode;
+            finish+="|"+B(Receiver.Mac(d.Key,finish));
+            string expected="OK|"+B(Receiver.Mac(d.Key,"OK|"+transcript));
+            if(Exchange(source.Address,finish,expected)!=expected)return false;
+            d.Host=source.Address.ToString();
+            connected=transcript;
+            return true;
+        });
+        if(connected==null)throw new IOException("Приёмник недоступен или доступ отозван.");
+        return connected;
     }
 }

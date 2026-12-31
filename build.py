@@ -17,8 +17,8 @@ targets.add_argument("--android-only", action="store_true")
 args = parser.parse_args()
 os.chdir(root)
 build = root / "build"
-dist = root / "dist" / "v2.9.4"
-classes = build / "v2.9.4-classes"
+dist = root / "dist" / "v2.9.5"
+classes = build / "v2.9.5-classes"
 for directory in (build, dist, classes):
     directory.mkdir(parents=True, exist_ok=True)
 

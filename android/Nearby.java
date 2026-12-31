@@ -20,7 +20,9 @@ final class Nearby implements AutoCloseable {
     final Set<InetAddress> broadcasts;
     final LanRoute route;
     private final ConnectivityManager manager;
+    private final Context app;
     Nearby(Context context) throws Exception {
+        app=context.getApplicationContext();
         manager=context.getSystemService(ConnectivityManager.class);
         route=new LanRoute(manager);
         broadcasts=route.targets("");
@@ -42,24 +44,32 @@ final class Nearby implements AutoCloseable {
         return p;
     }
     String message(DatagramPacket p){return new String(p.getData(),0,p.getLength(),StandardCharsets.US_ASCII);}
-    List<Pc> discover(String host) throws Exception {
+    List<Pc> discover(String host,java.util.function.BooleanSupplier cancelled) throws Exception {
         InetAddress direct=host==null?null:route.directPeer(host);
-        Set<InetAddress> targets=direct==null?broadcasts:Collections.singleton(direct);
         Map<String,Pc> pcs=new LinkedHashMap<>();
         String nonce=SecureLink.B64.encodeToString(random(16));
-        for(int i=0;i<4 && pcs.isEmpty();i++){
-            for(InetAddress ip:targets) try {SecureLink.send(socket,"NEAR|"+nonce,ip);}catch(IOException ignored){}
-            long until=SystemClock.elapsedRealtime()+700;
-            while(SystemClock.elapsedRealtime()<until){
-                DatagramPacket p=receive(until);if(p==null)break;
-                if(p.getPort()!=SecureLink.PORT || !route.contains(p.getAddress()) ||
-                        (direct!=null && !direct.equals(p.getAddress())))continue;
-                String[] f=message(p).split("\\|",-1);
-                if(f.length==4 && f[0].equals("PC") && f[1].equals(nonce) && f[2].matches("[a-f0-9]{32}"))
-                    try {
-                        pcs.put(f[2],new Pc(f,p.getAddress()));
-                        if(direct!=null)break;
-                    } catch(IllegalArgumentException ignored){}
+        try(Bonjour.Search search=direct==null?new Bonjour.Search(app,route,null):null){
+            if(search!=null)search.start();
+            // A fast broadcast reply must not hide a second receiver still resolving via DNS-SD.
+            for(int i=0;i<8 && (i<6 || pcs.isEmpty()) && !cancelled.getAsBoolean();i++){
+                Set<InetAddress> targets=new LinkedHashSet<>();
+                if(search!=null){
+                    if(i%2==0)targets.addAll(broadcasts);
+                    search.addTo(targets);
+                }else if(i%2==0)targets.add(direct);
+                for(InetAddress ip:targets) try {SecureLink.send(socket,"NEAR|"+nonce,ip);}catch(IOException ignored){}
+                long until=SystemClock.elapsedRealtime()+350;
+                while(SystemClock.elapsedRealtime()<until){
+                    DatagramPacket p=receive(until);if(p==null)break;
+                    if(p.getPort()!=SecureLink.PORT || !route.contains(p.getAddress()) ||
+                            (direct!=null && !direct.equals(p.getAddress())))continue;
+                    String[] f=message(p).split("\\|",-1);
+                    if(f.length==4 && f[0].equals("PC") && f[1].equals(nonce) && f[2].matches("[a-f0-9]{32}"))
+                        try {
+                            pcs.put(f[2],new Pc(f,p.getAddress()));
+                            if(direct!=null)return new ArrayList<>(pcs.values());
+                        } catch(IllegalArgumentException ignored){}
+                }
             }
         }
         if(pcs.isEmpty())throw new IOException((direct==null?"Включите приём звука и подключите оба устройства к одной сети.":
