@@ -197,18 +197,10 @@ public class Main extends Activity {
     private volatile int attempt;
     private android.app.AlertDialog progress;
     private void showProgress(String title,String message,int ticket) {
-        showProgress(title,message,ticket,false);
-    }
-    private void showProgress(String title,String message,int ticket,boolean offerAddress) {
         if(progress!=null)progress.dismiss();
-        android.app.AlertDialog.Builder dialog=new android.app.AlertDialog.Builder(this).setTitle(title).setMessage(message)
-            .setNegativeButton("Отмена",(d,w)->finishAttempt(ticket));
-        if(offerAddress)dialog.setNeutralButton("По IP-адресу",(d,w)->{
-            finishAttempt(ticket);enterAddress("");
-        });
-        progress=dialog.create();
-        progress.setOnCancelListener(d->finishAttempt(ticket));
-        progress.show();
+        progress=new android.app.AlertDialog.Builder(this).setTitle(title).setMessage(message)
+            .setNegativeButton("Отмена",(d,w)->finishAttempt(ticket))
+            .setOnCancelListener(d->finishAttempt(ticket)).show();
     }
     private void finishAttempt(int ticket) {
         if(ticket!=attempt)return;
@@ -232,20 +224,28 @@ public class Main extends Activity {
     private void error(Exception e){Toast.makeText(this,e.getLocalizedMessage(),Toast.LENGTH_LONG).show();}
     private void discover(String host) {
         int ticket=++attempt; pairing=true;updateComputer();
-        showProgress("Поиск приёмника","Ищем приёмник в вашей сети…",ticket,host==null);
+        java.util.List<Nearby.Pc> pcs=new java.util.ArrayList<>();
+        android.widget.ArrayAdapter<String> rows=new android.widget.ArrayAdapter<>(this,android.R.layout.simple_list_item_1);
+        if(host==null){
+            progress=new android.app.AlertDialog.Builder(this).setTitle("Ищем приёмники…")
+                .setAdapter(rows,(d,i)->{
+                    if(ticket==attempt)pair(pcs.get(i),++attempt);
+                })
+                .setNeutralButton("По IP-адресу",(d,w)->{finishAttempt(ticket);enterAddress("");})
+                .setNegativeButton("Отмена",(d,w)->finishAttempt(ticket))
+                .setOnCancelListener(d->finishAttempt(ticket)).show();
+        }else showProgress("Поиск приёмника","Проверяем адрес…",ticket);
         new Thread(()->{
-            try(Nearby nearby=new Nearby(this)){
-                java.util.List<Nearby.Pc> pcs=nearby.discover(host,()->ticket!=attempt);
-                runOnUiThread(()->{
+            try(Nearby nearby=new Nearby(this,host==null)){
+                nearby.discover(host,()->ticket!=attempt,pc->runOnUiThread(()->{
                     if(ticket!=attempt)return;
-                    if(pcs.size()==1){pair(pcs.get(0),ticket);return;}
-                    progress.dismiss();
-                    String[] names=new String[pcs.size()];
-                    for(int i=0;i<names.length;i++)names[i]=pcs.get(i).name;
-                    progress=new android.app.AlertDialog.Builder(this).setTitle("Выберите приёмник")
-                        .setItems(names,(d,i)->pair(pcs.get(i),ticket))
-                        .setNeutralButton("По IP-адресу",(d,w)->{finishAttempt(ticket);enterAddress("");})
-                        .setOnCancelListener(d->finishAttempt(ticket)).show();
+                    if(host!=null){pair(pc,ticket);return;}
+                    pcs.add(pc);
+                    boolean known=devices.info(pc.id).has("link");
+                    rows.add(pc.name+(known?" · сопряжён":""));
+                }));
+                if(host==null)runOnUiThread(()->{
+                    if(ticket==attempt)progress.setTitle("Выберите приёмник");
                 });
             }catch(Exception e){failed(ticket,e,host);}
         },"Find computers").start();
@@ -322,7 +322,7 @@ public class Main extends Activity {
                 new Thread(()->{try(java.io.OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
                     if(out==null)throw new java.io.IOException();
                     ReceiveService receiver=ReceiveService.current;
-                    out.write(("AudioDelivery 2.9.5 · Android\n"+(receiver==null?Stream.diagnostic():receiver.diagnostic())+"\n\n"+Events.read(this)).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.write(("AudioDelivery 2.9.6 · Android\n"+(receiver==null?Stream.diagnostic():receiver.diagnostic())+"\n\n"+Events.read(this)).getBytes(java.nio.charset.StandardCharsets.UTF_8));
                     runOnUiThread(()->Toast.makeText(this,"Журнал сохранён",Toast.LENGTH_SHORT).show());
                 }catch(Exception e){runOnUiThread(()->Toast.makeText(this,"Не удалось сохранить журнал",Toast.LENGTH_LONG).show());}},"Export log").start();
             }return;

@@ -129,18 +129,17 @@ final class SecureLink {
         String prefix=link+"|"+B64.encodeToString(nonce)+"|"+mode+"|"+B64.encodeToString(name.getBytes(StandardCharsets.UTF_8));
         String hello="H|"+prefix;
         hello+="|"+B64.encodeToString(mac(key,hello));
-        try(DatagramSocket s=route.open();
+        try(DatagramSocket s=route.open(receiverId!=null);
             Bonjour.Search search=receiverId==null?null:new Bonjour.Search(ctx,route,receiverId)) {
             s.setBroadcast(true);
             Set<InetAddress> hosts=route.targets(hints);
-            byte[] b=new byte[600]; long start=SystemClock.elapsedRealtime(),until=start+2400,resend=0; String finishMessage=null;
+            byte[] b=new byte[search==null?600:9001]; long start=SystemClock.elapsedRealtime(),until=start+2400,resend=0; String finishMessage=null;
             String challenge=null,expected=null; InetAddress server=null;
             while(SystemClock.elapsedRealtime()<until) {
-                if(search!=null && server==null && SystemClock.elapsedRealtime()-start>=250)search.start();
                 if(SystemClock.elapsedRealtime()>=resend) {
                     if(finishMessage!=null)send(s,finishMessage,server);
                     else {
-                        if(search!=null)search.addTo(hosts);
+                        if(search!=null && SystemClock.elapsedRealtime()-start>=250)search.poll(s,hosts);
                         for(InetAddress ip:hosts)try{send(s,hello,ip);}catch(IOException ignored){}
                     }
                     resend=SystemClock.elapsedRealtime()+350;
@@ -148,7 +147,11 @@ final class SecureLink {
                 s.setSoTimeout(250);
                 DatagramPacket reply=new DatagramPacket(b,b.length);
                 try{s.receive(reply);}catch(SocketTimeoutException timeout){continue;}
-                if(reply.getPort()!=PORT || !route.contains(reply.getAddress())) continue;
+                if(server==null && search!=null && search.accept(reply)){
+                    try{send(s,hello,reply.getAddress());}catch(IOException ignored){}
+                    continue;
+                }
+                if(reply.getPort()!=PORT || reply.getLength()>600 || !route.contains(reply.getAddress())) continue;
                 String msg=new String(b,0,reply.getLength(),StandardCharsets.US_ASCII);
                 if(server!=null && reply.getAddress().equals(server) && msg.equals(expected))
                     return new SecureLink(key,challenge,server,route);

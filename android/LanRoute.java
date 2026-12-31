@@ -52,9 +52,31 @@ final class LanRoute {
         return false;
     }
 
-    DatagramSocket open() throws IOException {
+    DatagramSocket open() throws IOException { return open(false); }
+
+    // Keep discovery on the same Wi-Fi and ephemeral port as the subsequent
+    // NEAR probes. We expect unicast replies and never join a multicast group.
+    private DatagramSocket create(boolean discovery) throws IOException {
+        if(!discovery)return new DatagramSocket();
+        MulticastSocket socket=null;
+        try{
+            socket=new MulticastSocket(null);
+            socket.setReuseAddress(false);
+            socket.bind(new InetSocketAddress(0));
+            socket.setTimeToLive(255);
+            String name=properties.getInterfaceName();
+            NetworkInterface nic=name==null?null:NetworkInterface.getByName(name);
+            if(nic!=null)socket.setNetworkInterface(nic);
+            return socket;
+        }catch(IOException | SecurityException unavailable){
+            if(socket!=null)socket.close();
+            return new DatagramSocket();
+        }
+    }
+
+    DatagramSocket open(boolean discovery) throws IOException {
         if(!systemRoute){
-            DatagramSocket socket=new DatagramSocket();
+            DatagramSocket socket=create(discovery);
             try{
                 wifi.bindSocket(socket);
                 return socket;

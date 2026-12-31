@@ -21,12 +21,16 @@ final class Nearby implements AutoCloseable {
     final LanRoute route;
     private final ConnectivityManager manager;
     private final Context app;
-    Nearby(Context context) throws Exception {
+    private final String self;
+    private final byte[] buffer=new byte[9001];
+    Nearby(Context context) throws Exception {this(context,false);}
+    Nearby(Context context,boolean discovery) throws Exception {
         app=context.getApplicationContext();
         manager=context.getSystemService(ConnectivityManager.class);
         route=new LanRoute(manager);
+        self=new Devices(app,"incoming-devices").prefs.getString("receiverId","");
         broadcasts=route.targets("");
-        socket=route.open();
+        socket=route.open(discovery);
         try {socket.setBroadcast(true);} catch(Exception e){socket.close();throw e;}
     }
     public void close(){socket.close();}
@@ -39,43 +43,69 @@ final class Nearby implements AutoCloseable {
     }
     DatagramPacket receive(long until) throws IOException {
         socket.setSoTimeout((int)Math.max(1,until-SystemClock.elapsedRealtime()));
-        DatagramPacket p=new DatagramPacket(new byte[1024],1024);
+        DatagramPacket p=new DatagramPacket(buffer,buffer.length);
         try {socket.receive(p);}catch(SocketTimeoutException timeout){return null;}
         return p;
     }
     String message(DatagramPacket p){return new String(p.getData(),0,p.getLength(),StandardCharsets.US_ASCII);}
-    List<Pc> discover(String host,java.util.function.BooleanSupplier cancelled) throws Exception {
-        InetAddress direct=host==null?null:route.directPeer(host);
-        Map<String,Pc> pcs=new LinkedHashMap<>();
-        String nonce=SecureLink.B64.encodeToString(random(16));
-        try(Bonjour.Search search=direct==null?new Bonjour.Search(app,route,null):null){
-            if(search!=null)search.start();
-            // A fast broadcast reply must not hide a second receiver still resolving via DNS-SD.
-            for(int i=0;i<8 && (i<6 || pcs.isEmpty()) && !cancelled.getAsBoolean();i++){
-                Set<InetAddress> targets=new LinkedHashSet<>();
-                if(search!=null){
-                    if(i%2==0)targets.addAll(broadcasts);
-                    search.addTo(targets);
-                }else if(i%2==0)targets.add(direct);
-                for(InetAddress ip:targets) try {SecureLink.send(socket,"NEAR|"+nonce,ip);}catch(IOException ignored){}
-                long until=SystemClock.elapsedRealtime()+350;
-                while(SystemClock.elapsedRealtime()<until){
-                    DatagramPacket p=receive(until);if(p==null)break;
-                    if(p.getPort()!=SecureLink.PORT || !route.contains(p.getAddress()) ||
-                            (direct!=null && !direct.equals(p.getAddress())))continue;
-                    String[] f=message(p).split("\\|",-1);
-                    if(f.length==4 && f[0].equals("PC") && f[1].equals(nonce) && f[2].matches("[a-f0-9]{32}"))
-                        try {
-                            pcs.put(f[2],new Pc(f,p.getAddress()));
-                            if(direct!=null)return new ArrayList<>(pcs.values());
-                        } catch(IllegalArgumentException ignored){}
-                }
+    private void addSavedAddresses(Set<InetAddress> targets){
+        Devices saved=new Devices(app);
+        for(String id:saved.ids()){
+            for(String host:saved.info(id).optString("hosts").split(",")){
+                if(targets.size()>=24)return;
+                try{targets.add(route.directPeer(host));}catch(IOException ignored){}
             }
         }
-        if(pcs.isEmpty())throw new IOException((direct==null?"Включите приём звука и подключите оба устройства к одной сети.":
+    }
+    private boolean probe(InetAddress address,String request){
+        try{SecureLink.send(socket,request,address);return true;}
+        catch(IOException | SecurityException unavailable){return false;}
+    }
+    void discover(String host,java.util.function.BooleanSupplier cancelled,
+                  java.util.function.Consumer<Pc> found) throws Exception {
+        InetAddress direct=host==null?null:route.directPeer(host);
+        Set<String> seen=new HashSet<>();
+        String nonce=SecureLink.B64.encodeToString(random(16));
+        String request="NEAR|"+nonce;
+        Set<InetAddress> saved=new LinkedHashSet<>();
+        if(direct==null)addSavedAddresses(saved);
+        boolean sent=false;
+        try(Bonjour.Search search=direct==null?new Bonjour.Search(app,route,null):null){
+            // Return discoveries as they arrive. Keep looking even if a known PC replies first.
+            for(int i=0;i<(direct==null?15:8) && !cancelled.getAsBoolean();i++){
+                Set<InetAddress> targets=new LinkedHashSet<>();
+                if(search!=null){
+                    if(i%4==0){targets.addAll(broadcasts);targets.addAll(saved);}
+                    search.poll(socket,targets);
+                }else if(i%2==0)targets.add(direct);
+                for(InetAddress ip:targets)sent|=probe(ip,request);
+                long until=SystemClock.elapsedRealtime()+350;
+                while(!cancelled.getAsBoolean() && SystemClock.elapsedRealtime()<until){
+                    DatagramPacket p=receive(until);if(p==null)break;
+                    if(search!=null && search.accept(p)){
+                        sent|=probe(p.getAddress(),request);
+                        continue;
+                    }
+                    if(p.getPort()!=SecureLink.PORT || p.getLength()>1024 || !route.contains(p.getAddress()) ||
+                            (direct!=null && !direct.equals(p.getAddress())))continue;
+                    String[] f=message(p).split("\\|",-1);
+                    if(f.length!=4 || !f[0].equals("PC") || !f[1].equals(nonce) || f[2].equals(self) ||
+                            !f[2].matches("[a-f0-9]{32}") || seen.size()>=48 || seen.contains(f[2]))continue;
+                    Pc pc;
+                    try{pc=new Pc(f,p.getAddress());}catch(IllegalArgumentException ignored){continue;}
+                    if(pc.name.trim().isEmpty())continue;
+                    seen.add(pc.id);
+                    found.accept(pc);
+                    if(direct!=null)return;
+                }
+            }
+            if(search!=null)Events.add(app,search.summary()+" · приёмников "+seen.size());
+        }
+        if(cancelled.getAsBoolean())return;
+        if(!sent)throw new IOException("Не удалось отправить запрос по Wi-Fi. Проверьте доступ к локальной сети.");
+        if(seen.isEmpty())throw new IOException((direct==null?"Приёмники не найдены. Оставьте экран приёма открытым. Если поиск в сети недоступен, подключитесь по IP-адресу.":
             "Приёмник не ответил. Проверьте IP-адрес и включите приём звука.")+
             (LanRoute.vpnActive(manager)?" В настройках VPN проверьте доступ к локальной сети (Allow LAN).":""));
-        return new ArrayList<>(pcs.values());
     }
     String exchange(Pc pc,String request,String prefix) throws IOException {
         if(!route.contains(pc.ip))throw new IOException("Сеть Wi-Fi изменилась. Повторите поиск.");

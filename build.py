@@ -18,8 +18,8 @@ args = parser.parse_args()
 os.chdir(root)
 build = root / "build"
 dist = root / "dist" / "v2.9.5"
-classes = build / "v2.9.5-classes"
-for directory in (build, dist, classes):
+classes = build / "v2.9.6-classes"
+for directory in (build, dist):
     directory.mkdir(parents=True, exist_ok=True)
 
 sdk = Path(os.getenv("ANDROID_HOME", r"C:\Program Files (x86)\Android\android-sdk"))
@@ -47,6 +47,9 @@ if not args.android_only:
         *Path("windows").resolve().glob("*.cs"))
 if args.windows_only:
     raise SystemExit(0)
+dist = root / "dist" / "v2.9.6"
+for directory in (dist, classes):
+    directory.mkdir(parents=True, exist_ok=True)
 jdk = Path(shutil.which("javac")).resolve().parent
 os.environ["JAVA_HOME"] = str(jdk.parent)
 os.environ["PATH"] = str(jdk) + os.pathsep + os.environ["PATH"]

@@ -48,7 +48,7 @@ public class Stream extends Service {
         if(ReceiveService.current!=null || intent==null || !intent.hasExtra("grant")){stopSelf();return START_NOT_STICKY;}
         volumePercent=getSharedPreferences("audio",0).getInt("volume",100);
         sentFrames=captureResets=captureErrors=networkErrors=reconnects=lastAckAge=0;
-        Events.add(this,"Android 2.9.5 · начало трансляции");
+        Events.add(this,"Android 2.9.6 · начало трансляции");
         status="Подключение…";startForeground(1,notification());getSystemService(NotificationManager.class).cancel(2);
         try {
             projection=getSystemService(MediaProjectionManager.class).getMediaProjection(Activity.RESULT_OK,intent.getParcelableExtra("grant"));

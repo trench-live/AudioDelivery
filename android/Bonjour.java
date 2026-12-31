@@ -4,7 +4,10 @@ import android.content.Context;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
+import android.os.SystemClock;
 import java.io.IOException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.util.ArrayDeque;
@@ -61,22 +64,54 @@ final class Bonjour {
         private final Set<String> seen=new HashSet<>();
         private final ArrayDeque<NsdServiceInfo> pending=new ArrayDeque<>();
         private final Set<InetAddress> addresses=new LinkedHashSet<>();
+        private final Set<InetAddress> directAnswers=new HashSet<>();
+        private byte[] query;
+        private long nextQuery;
+        private int attempts,sent;
         private boolean started,resolving,closed;
 
         Search(Context context,LanRoute route,String receiverId){
             nsd=manager(context);
             this.route=route;
-            expected=receiverId==null?null:"AD-"+receiverId;
+            expected=receiverId;
         }
-        synchronized void start(){
-            if(nsd==null || started || closed)return;
-            started=true;
-            try{nsd.discoverServices(TYPE,PROTOCOL,this);}
-            catch(RuntimeException unavailable){closed=true;}
+        // Same one-shot PTR request as Windows. Even if Android NSD fails or
+        // returns only IPv6, the receiver can reply directly over IPv4.
+        void poll(DatagramSocket socket,Set<InetAddress> targets){
+            if(query==null){
+                query=MdnsQuery.query();
+                if(nsd!=null)try{
+                    started=true;
+                    nsd.discoverServices(TYPE,PROTOCOL,this);
+                }catch(RuntimeException unavailable){started=false;}
+            }
+            long now=SystemClock.elapsedRealtime();
+            if(attempts<3 && now>=nextQuery){
+                attempts++;
+                nextQuery=now+1000;
+                try{
+                    InetAddress group=InetAddress.getByAddress(new byte[]{(byte)224,0,0,(byte)251});
+                    socket.send(new DatagramPacket(query,query.length,group,MdnsQuery.PORT));
+                    sent++;
+                }catch(IOException | SecurityException ignored){/* NSD and NEAR still work. */}
+            }
+            synchronized(this){targets.addAll(addresses);}
+            targets.addAll(directAnswers);
         }
-        synchronized void addTo(Set<InetAddress> targets){targets.addAll(addresses);}
+        // Only use the source of a matching response as a candidate. Do not
+        // follow an arbitrary address from an additional DNS record.
+        boolean accept(DatagramPacket reply){
+            if(query==null || reply.getPort()!=MdnsQuery.PORT || directAnswers.size()>=24 ||
+                    !route.contains(reply.getAddress()) || directAnswers.contains(reply.getAddress()) ||
+                    !MdnsQuery.matches(query,reply.getData(),reply.getLength(),expected))return false;
+            try{return directAnswers.add(route.directPeer(reply.getAddress().getHostAddress()));}
+            catch(IOException rejected){return false;}
+        }
+        synchronized String summary(){
+            return "Bonjour · запросов "+sent+" · ответили "+directAnswers.size()+" · адресов от Android "+addresses.size();
+        }
         public void onDiscoveryStarted(String type){}
-        public synchronized void onStartDiscoveryFailed(String type,int error){closed=true;}
+        public synchronized void onStartDiscoveryFailed(String type,int error){started=false;}
         public void onDiscoveryStopped(String type){}
         public void onStopDiscoveryFailed(String type,int error){}
         public void onServiceLost(NsdServiceInfo info){}
@@ -84,10 +119,7 @@ final class Bonjour {
             if(closed || seen.size()>=24)return;
             if(Build.VERSION.SDK_INT>=33 && info.getNetwork()!=null && !route.wifi.equals(info.getNetwork()))return;
             String name=info.getServiceName();
-            // A service name can acquire a suffix when the OS detects a name collision.
-            if(name==null || !name.matches("(?i)AD-[0-9a-f]{32}(?: \\([0-9]+\\)|-[0-9]+)?") ||
-                    (expected!=null && !name.regionMatches(true,0,expected,0,expected.length())) ||
-                    !seen.add(name))return;
+            if(!MdnsQuery.acceptsName(name,expected) || !seen.add(name))return;
             pending.add(info);
             resolveNext();
         }
