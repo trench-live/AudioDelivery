@@ -5,6 +5,7 @@ import CryptoKit
 struct ReceiverSource: Identifiable, Equatable {
     let id: String
     let name: String
+    let originalName: String
     let volume: Int
     let connected: Bool
 }
@@ -128,11 +129,10 @@ extension SourceDirectory {
     }
 
     func displaySources(active: Set<String>, storage: ReceiverStorage) -> [ReceiverSource] {
-        let counts = Dictionary(grouping: pairs, by: \.name)
+        let labels = DeviceNames.labels(pairs.map { ($0.id, $0.name) })
         return pairs.map { source in
-            let duplicate = (counts[source.name]?.count ?? 0) > 1
-            let label = duplicate ? source.name + " · " + source.id.prefix(6).uppercased() : source.name
-            return ReceiverSource(id: source.id, name: label, volume: storage.volume(source.id),
+            ReceiverSource(id: source.id, name: labels[source.id] ?? source.name,
+                                  originalName: source.name, volume: storage.volume(source.id),
                                   connected: active.contains(source.id))
         }
     }

@@ -11,10 +11,7 @@ struct NearbyReceiver: Identifiable, Equatable {
         guard data.count <= 256, let text = String(data: data, encoding: .ascii) else { return nil }
         let fields = text.components(separatedBy: "|")
         guard fields.count == 4, fields[0] == "PC", fields[1] == nonce, validID(fields[2]),
-              let bytes = Data(base64Encoded: fields[3]), (1...120).contains(bytes.count),
-              let label = String(data: bytes, encoding: .utf8) else { return nil }
-        let name = label.components(separatedBy: .controlCharacters).joined().trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty else { return nil }
+              let name = DeviceNames.decode(fields[3]) else { return nil }
         return Self(id: fields[2], name: name, host: host)
     }
 }

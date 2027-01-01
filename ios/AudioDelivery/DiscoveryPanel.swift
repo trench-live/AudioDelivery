@@ -28,6 +28,8 @@ struct DiscoveryPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             ForEach(found) { device in
+                let saved = model.saved.first { $0.receiverID == device.id }
+                let alias = saved.flatMap { DeviceNames.alias($0.id) }
                 Button {
                     stop()
                     model.pair(host: device.host, id: device.id)
@@ -35,11 +37,11 @@ struct DiscoveryPanel: View {
                     HStack(spacing: 12) {
                         Image(systemName: "hifispeaker.2").font(.title3)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(device.name).font(.headline).multilineTextAlignment(.leading)
+                            Text(alias ?? device.name).font(.headline).multilineTextAlignment(.leading)
                             Text(device.host).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if model.saved.contains(where: { $0.receiverID == device.id }) {
+                        if saved != nil {
                             Image(systemName: "checkmark.circle").accessibilityLabel("Уже сопряжён")
                         } else { Image(systemName: "plus.circle") }
                     }.padding(14).background(accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))

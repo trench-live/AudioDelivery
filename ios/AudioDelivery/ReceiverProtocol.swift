@@ -51,8 +51,7 @@ private struct PairingOffer {
 
     init?(host: String, receiver: String, label: String, request: String,
           fields: [String], key: SecKey, now: TimeInterval) {
-        guard let bytes = Data(base64Encoded: fields[3]), (1...120).contains(bytes.count),
-              let decoded = String(data: bytes, encoding: .utf8),
+        guard let name = DeviceNames.decode(fields[3]),
               let pub = SecKeyCopyPublicKey(key),
               let representation = SecKeyCopyExternalRepresentation(pub, nil) else { return nil }
         // The inverse of DeliveryClient.encryptSecret: PKCS#1 RSAPublicKey (2048 bits, 65537).
@@ -62,8 +61,6 @@ private struct PairingOffer {
         let modulus = der.subdata(in: 9..<265).base64EncodedString()
         let nonce = randomKey(.bits128).base64EncodedString()
         let link = newLinkID()
-        let name = decoded.components(separatedBy: .controlCharacters).joined().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return nil }
         self.host = host
         self.id = link
         self.request = request
@@ -94,8 +91,10 @@ private struct SourceChallenge {
     let prefix: String
     let nonce: String
     let finish: String
+    let announcedName: String?
     let expires: TimeInterval
-    var finished = false
+    var approval: Data?
+    var finished: Bool { approval != nil }
     var transcript: String { prefix + "|" + nonce }
 }
 
@@ -109,7 +108,7 @@ final class ReceiverProtocol {
     private(set) var invite: ReceiverInvite?
     private let storage: ReceiverStorage
     private var directory: SourceDirectory?
-    private var label = ""
+    private var label: String { DeviceNames.encoded }
     private let keys = PairingKey()
     private var offer: PairingOffer?
     private var challenges: [String: SourceChallenge] = [:]
@@ -154,7 +153,7 @@ final class ReceiverProtocol {
             try storage.saveDirectory(PropertyListEncoder().encode(saved))
         }
         directory = saved
-        label = Data(("iPhone · " + saved.receiverID.prefix(4).uppercased()).utf8).base64EncodedString()
+        DeviceNames.useDefault(for: saved.receiverID)
     }
 
     func reset() {
@@ -216,6 +215,7 @@ final class ReceiverProtocol {
         if let replacing {
             storage.setVolume(sender.id, storage.volume(replacing))
             storage.setVolume(replacing, nil)
+            DeviceNames.retire(replacing, replacingWith: sender.id)
             challenges[replacing] = nil
         }
         offer = nil
@@ -235,6 +235,7 @@ final class ReceiverProtocol {
         try storage.saveDirectory(PropertyListEncoder().encode(updated))
         directory = updated
         storage.setVolume(source.id, nil)
+        DeviceNames.retire(source.id)
         if offer?.id == id || offer?.replacing == id {
             if let pending = offer { challenges[pending.id] = nil }
             offer = nil
@@ -247,6 +248,19 @@ final class ReceiverProtocol {
     func setVolume(id: String, percent: Int) throws {
         guard directory?.pairs.contains(where: { $0.id == id }) == true else { return }
         storage.setVolume(id, min(100, max(0, percent)))
+    }
+
+    private func learnName(_ name: String, for id: String) {
+        guard var updated = directory, let index = updated.pairs.firstIndex(where: { $0.id == id }),
+              updated.pairs[index].name != name else { return }
+        updated.pairs[index] = PairedSource(id: id, name: name, secret: updated.pairs[index].secret)
+        do {
+            try storage.saveDirectory(PropertyListEncoder().encode(updated))
+            directory = updated
+        } catch {
+            // A cosmetic update can wait for the next connection. Don't stop playback.
+            onPairingError?("Не удалось сохранить новое имя устройства.")
+        }
     }
 
     func handle(_ packet: Data, host: String, now: TimeInterval, reply: (Data) -> Void) {
@@ -312,9 +326,16 @@ final class ReceiverProtocol {
                 if let saved = challenges[id], saved.prefix == prefix, saved.host == host, saved.expires > now {
                     challenge = saved
                 } else {
+                    var announced: String?
+                    if fields[4].hasPrefix(NameHandshake.marker) {
+                        guard let name = DeviceNames.decode(String(fields[4].dropFirst(NameHandshake.marker.count)))
+                        else { return }
+                        announced = name
+                    }
                     let nonce = randomKey(.bits128).base64EncodedString()
                     let finish = ["F", id, fields[2], nonce, fields[3]].joined(separator: "|")
-                    challenge = SourceChallenge(host: host, prefix: prefix, nonce: nonce, finish: finish, expires: now + 5)
+                    challenge = SourceChallenge(host: host, prefix: prefix, nonce: nonce, finish: finish,
+                                                announcedName: announced, expires: now + 5)
                     challenges[id] = challenge
                 }
                 let body = "C|" + challenge.transcript
@@ -339,9 +360,17 @@ final class ReceiverProtocol {
                         sessions[id] = ReceivedStream(host: host, key: sender.key, transcript: challenge.transcript, now: now)
                     }
                 }
-                challenges[id]?.finished = true
-                let tag = mac(sender.key, "OK|" + challenge.transcript).base64EncodedString()
-                reply(Data(("OK|" + tag).utf8))
+                if let approval = challenge.approval { reply(approval); return }
+                let response: String
+                if let name = challenge.announcedName {
+                    learnName(name, for: id)
+                    response = NameHandshake.reply(key: sender.key, transcript: challenge.transcript, label: label)
+                } else {
+                    response = "OK|" + mac(sender.key, "OK|" + challenge.transcript).base64EncodedString()
+                }
+                let approval = Data(response.utf8)
+                challenges[id]?.approval = approval
+                reply(approval)
             }
         default: break
         }

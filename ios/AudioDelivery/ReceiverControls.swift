@@ -56,6 +56,8 @@ private struct RoutePicker: UIViewRepresentable {
 struct ReceiverControls: View {
     @ObservedObject var model: ReceiverModel
     let accent: Color
+    let ownName: String
+    let rename: (ReceiverSource) -> Void
     @State private var removing: ReceiverSource?
     private var state: ReceiverState { model.state }
 
@@ -86,7 +88,7 @@ struct ReceiverControls: View {
                         Text("Автопоиск недоступен. Подключитесь по IP-адресу.")
                             .font(.subheadline).foregroundStyle(.secondary)
                     } else if state.playing.isEmpty {
-                        Text("Выберите этот iPhone на отправителе. Оставьте приложение открытым до начала воспроизведения.")
+                        Text("Выберите «\(ownName)» на отправителе. Оставьте приложение открытым до начала воспроизведения.")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                     DisclosureGroup("Адрес iPhone") {
@@ -137,7 +139,7 @@ struct ReceiverControls: View {
                 Text("Источники").font(.title2.bold())
                 ForEach(state.sources) { source in
                     SourceControl(source: source, playing: state.playing.contains(source.id), media: state.media[source.id],
-                                  accent: accent, service: model.service) {
+                                  accent: accent, service: model.service, rename: { rename(source) }) {
                         removing = source
                     }
                 }
@@ -176,6 +178,7 @@ private struct SourceControl: View {
     let media: RemoteTrack?
     let accent: Color
     let service: ReceiverService
+    let rename: () -> Void
     let forget: () -> Void
     @State private var adjustment: Double?
 
@@ -193,6 +196,7 @@ private struct SourceControl: View {
                 }
                 Spacer()
                 Menu {
+                    Button("Переименовать", systemImage: "pencil", action: rename)
                     Button("Забыть устройство", role: .destructive, action: forget)
                 } label: {
                     Image(systemName: "ellipsis.circle").font(.title2).frame(width: 44, height: 44)

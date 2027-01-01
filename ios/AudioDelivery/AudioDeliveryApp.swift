@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 @main
 struct AudioDeliveryApp: App {
@@ -91,6 +92,8 @@ final class SenderModel: ObservableObject {
         client.updateAddress(host)
     }
 
+    func namesChanged() { client.namesChanged() }
+
     private func stop(_ message: String? = nil) {
         music.stop()
         let current = capture
@@ -112,6 +115,8 @@ final class SenderModel: ObservableObject {
             phase = .idle
             digits = ""
             stats = SenderStats()
+        case .names(let items):
+            saved = items
         case .metrics(let snapshot):
             stats = snapshot
             music.refresh()
@@ -169,6 +174,7 @@ private struct DeliveryView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var adding = false
     @State private var diagnostics = false
+    @State private var editingName: DeviceNameEdit?
     @State private var confirmForget = false
     @State private var editAddress = false
     @State private var newAddress = ""
@@ -180,12 +186,25 @@ private struct DeliveryView: View {
     private var pairing: Bool { model.phase == .finding || model.phase == .verifying }
 
     var body: some View {
+        let ownName = DeviceNames.own
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 HStack(spacing: 12) {
                     Image("Brand").resizable().frame(width: 46, height: 46).accessibilityHidden(true)
-                    Text("AudioDelivery").font(.title.bold()).minimumScaleFactor(0.7)
-                    Spacer()
+                    Button { editingName = DeviceNameEdit() } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("AudioDelivery").font(.title.bold()).lineLimit(1).minimumScaleFactor(0.7)
+                            HStack(spacing: 5) {
+                                Text(ownName).font(.subheadline).lineLimit(1)
+                                Image(systemName: "pencil").font(.caption.weight(.semibold))
+                            }.foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Изменить имя этого iPhone")
+                    .accessibilityValue(ownName)
                     Button { diagnostics = true } label: {
                         Image(systemName: "chart.bar.xaxis").font(.title3.weight(.semibold))
                             .frame(width: 44, height: 44)
@@ -203,7 +222,9 @@ private struct DeliveryView: View {
                 .disabled(!idle || input.state.enabled || input.changing)
 
                 if showReceiver {
-                    ReceiverControls(model: input, accent: accent)
+                    ReceiverControls(model: input, accent: accent, ownName: ownName) { source in
+                        editingName = DeviceNameEdit(link: source.id, original: source.originalName)
+                    }
                 } else {
                     sender
                 }
@@ -215,6 +236,13 @@ private struct DeliveryView: View {
         .tint(accent)
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { input.service.foreground() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .deviceNamesChanged).receive(on: RunLoop.main)) { _ in
+            model.namesChanged()
+            input.service.namesChanged()
+        }
+        .sheet(item: $editingName) { edit in
+            DeviceNameEditor(edit: edit, accent: accent)
         }
         .sheet(isPresented: $diagnostics) {
             DiagnosticsView(sender: model, receiver: input, receiving: showReceiver, accent: accent)
@@ -267,16 +295,17 @@ private struct DeliveryView: View {
                     }
                     Spacer()
                     Menu {
+                        renameAction(device)
                         Button("Изменить IP-адрес") {
                             newAddress = device.host
                             editAddress = true
                         }
-                        Button("Забыть устройство", role: .destructive) { confirmForget = true }
+                        .disabled(!idle)
+                        Button("Забыть устройство", role: .destructive) { confirmForget = true }.disabled(!idle)
                     } label: {
                         Image(systemName: "ellipsis.circle").font(.title2).frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("Настройки приёмника")
-                    .disabled(!idle)
                 }
             }
             if let message = model.error {
@@ -306,6 +335,8 @@ private struct DeliveryView: View {
                                 Image(systemName: "chevron.right").font(.caption)
                             }.frame(minHeight: 36)
                         }
+                        .contextMenu { renameAction(device) }
+                        .accessibilityAction(named: "Переименовать") { rename(device) }
                     }
                 }
                 Button { adding.toggle() } label: {
@@ -336,6 +367,14 @@ private struct DeliveryView: View {
             }
             hint("В системном окне выберите весь экран. AudioDelivery отправляет только звук, без изображения и микрофона.")
         }
+    }
+
+    private func rename(_ device: SavedReceiver) {
+        editingName = DeviceNameEdit(link: device.id, original: device.originalName)
+    }
+
+    private func renameAction(_ device: SavedReceiver) -> some View {
+        Button("Переименовать", systemImage: "pencil") { rename(device) }
     }
 
     private func hint(_ text: String) -> some View {

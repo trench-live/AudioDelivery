@@ -225,6 +225,59 @@ private struct TestSender {
     }
 }
 
+private func testNames() throws {
+    let store = MemoryStorage()
+    let rx = ReceiverProtocol(storage: store)
+    try rx.load()
+    let own = "Машина 🚗"
+    let alias = "Саша"
+    let actual = "Новый телефон"
+    let sender = TestSender(host: "192.0.2.12")
+    let link = try sender.pair(rx)
+    try rx.setVolume(id: link, percent: 31)
+    DeviceNames.setOwn(own)
+    DeviceNames.setAlias(alias, for: link)
+    precondition(DeviceNames.valid(String(repeating: "я", count: 32)))
+    precondition(!DeviceNames.valid(String(repeating: "я", count: 33)))
+    precondition(!DeviceNames.valid("a\u{202e}b") && !DeviceNames.valid(" \n"))
+    precondition(!DeviceNames.valid(String(repeating: "🚗", count: 31)))
+    precondition(DeviceNames.decode("AA==") == nil)
+    let nonce = randomKey(.bits128).base64EncodedString()
+    let ownLabel = Data(own.utf8).base64EncodedString()
+    let discovered = sender.request(rx, "NEAR|" + nonce)
+    precondition(discovered == "PC|" + nonce + "|" + rx.receiverID! + "|" + ownLabel)
+    let announced = "N1:" + Data(actual.utf8).base64EncodedString()
+    let prefix = [link, nonce, "play", announced].joined(separator: "|")
+    let challenge = sender.request(rx, sender.authenticated("H|" + prefix))!
+    let salt = challenge.components(separatedBy: "|")[5]
+    let transcript = prefix + "|" + salt
+    precondition(rx.sources.first?.originalName == "Phone")
+    let finish = sender.authenticated(["F", link, nonce, salt, "play"].joined(separator: "|"))
+    let response = sender.request(rx, finish)!
+    let tag = mac(sender.key, "OKN|" + transcript + "|" + ownLabel).base64EncodedString()
+    precondition(response == "OKN|" + ownLabel + "|" + tag)
+    precondition(sender.request(rx, finish) == response)
+    func verified(_ text: String) -> String? {
+        NameHandshake.approvedName(text.components(separatedBy: "|"), key: sender.key,
+                                   transcript: transcript, previous: "Saved")
+    }
+    precondition(verified(response) == own && verified("OKN|U2F2ZWQ=|" + tag) == nil)
+    precondition(verified("OK|" + mac(sender.key, "OK|" + transcript).base64EncodedString()) == "Saved")
+    precondition(rx.sources.first?.name == alias && rx.sources.first?.originalName == actual)
+    precondition(rx.sources.first?.connected == true && rx.sources.first?.volume == 31)
+    let restored = ReceiverProtocol(storage: store)
+    try restored.load()
+    precondition(restored.sources.first?.name == alias)
+    DeviceNames.setAlias("", for: link)
+    precondition(restored.sources.first?.name == actual)
+    DeviceNames.setAlias(alias, for: link)
+    try restored.forget(id: link)
+    precondition(DeviceNames.alias(link) == nil)
+    DeviceNames.setOwn("")
+    precondition(DeviceNames.own == DeviceNames.defaultName)
+    print("PASS: authenticated name refresh, private override, volume, reset, legacy reply and forgetting")
+}
+
 private func testRenewal() throws {
     let storage = MemoryStorage()
     let receiver = ReceiverProtocol(storage: storage)
@@ -274,10 +327,12 @@ private func testRenewal() throws {
     _ = replacement.connect(receiver, link: race, mode: "pair", shouldCommit: false)
     precondition(errors == 2 && receiver.sources.first?.connected == true)
     receiver.tick(now: 12)
+    DeviceNames.setAlias("Personal", for: a)
     let renewed = try replacement.pair(receiver, replacing: a, candidates: [a,b])
     let restored = ReceiverProtocol(storage: storage)
     try restored.load()
     precondition(restored.sources.map(\.id) == [renewed,b])
+    precondition(restored.sources.first?.name == "Personal" && DeviceNames.alias(a) == nil)
     precondition(restored.sources.map(\.volume) == [42,100] && storage.levels[a] == nil)
     let old = first.authenticated("H|\(a)|\(nonce)|play|\(first.label)")
     precondition(first.request(restored, old) == nil)
@@ -301,6 +356,11 @@ private func testUpgrade() throws {
     try book.select(link)
     let updated = try SenderLibrary.decode(JSONEncoder().encode(book))
     precondition(updated.pairs.count == 2 && updated.active?.host == "192.0.2.2")
+    precondition(updated.summaries[0].name != updated.summaries[1].name)
+    DeviceNames.setAlias("Колонка", for: link)
+    precondition(updated.summaries[0].name == "Колонка" && updated.active?.name == "Saved")
+    precondition(updated.summaries[1].name == "Saved")
+    DeviceNames.setAlias("", for: link)
     var repaired = updated
     let replacement = ReceiverPair(name: second.name, host: second.host,
         link: String(repeating: "f", count: 32), secret: randomKey(.bits256), receiverID: second.receiverID)
@@ -352,6 +412,8 @@ private func testSender() throws {
 @main
 struct IOSReceiverTest {
     static func main() throws {
+        defer { UserDefaults.standard.removePersistentDomain(forName: DeviceNames.testSuite) }
+        try testNames()
         try testUpgrade()
         try testRenewal()
         try testSender()

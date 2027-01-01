@@ -183,6 +183,10 @@ final class ReceiverService {
         }
     }
 
+    func namesChanged() {
+        queue.async { self.publish() }
+    }
+
     func enable(_ enabled: Bool) {
         queue.async {
             // Always finish a toggle, even when a repeated attempt yields the same error.
