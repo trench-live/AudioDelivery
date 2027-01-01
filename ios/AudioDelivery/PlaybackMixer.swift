@@ -21,11 +21,12 @@ final class PlaybackMixer {
     private var ownsSession = false
     private var retryAt: TimeInterval = 0
     private var lastRender: TimeInterval = 0
+    private var maxOutputGapMs = 0
     private var route = ""
     private var errorText = ""
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    func push(id: String, sequence: Int, pcm: Data, volume: Int) {
+    func push(id: String, sequence: Int, pcm: Data, volume: Int, progress: PlaybackProgress) {
         // A slow route activation must not block UDP acknowledgements or retain
         // an arbitrary amount of incoming data while iOS switches hardware.
         guard pcm.count == PlaybackBuffer.packetBytes, pending.wait(timeout: .now()) == .success else { return }
@@ -34,10 +35,10 @@ final class PlaybackMixer {
             defer { self.pending.signal() }
             guard !self.interrupted, arrival >= self.acceptAfter, self.now - arrival < 0.3 else { return }
             let track: PlaybackBuffer
-            if let active = self.tracks[id] {
+            if let active = self.tracks[id], active.progress === progress {
                 track = active
             } else {
-                track = PlaybackBuffer()
+                track = PlaybackBuffer(progress: progress)
                 self.tracks[id] = track
             }
             track.volume = volume
@@ -52,7 +53,7 @@ final class PlaybackMixer {
     }
 
     /// Low-rate observation only. Never synchronously wait on audio from the UI or UDP queue.
-    func snapshot(_ receive: @escaping ([String: PlaybackStats], Int) -> Void) {
+    func snapshot(_ receive: @escaping ([String: PlaybackStats], Int, Int) -> Void) {
         worker.async {
             var outputMs = 0
             if let graph = self.output, graph.engine.isRunning {
@@ -64,7 +65,7 @@ final class PlaybackMixer {
                     outputMs += Int((latency * 1000).rounded())
                 }
             }
-            receive(self.tracks.mapValues { $0.stats }, outputMs)
+            receive(self.tracks.mapValues { $0.stats }, outputMs, self.maxOutputGapMs)
         }
     }
 
@@ -240,7 +241,9 @@ final class PlaybackMixer {
             self?.worker.async { [weak self, weak graph] in
                 // Stopping the old player also completes its scheduled buffers.
                 guard let self, let graph, self.output === graph else { return }
-                self.lastRender = self.now
+                let stamp = self.now
+                self.maxOutputGapMs = max(self.maxOutputGapMs, Int(((stamp - self.lastRender) * 1000).rounded()))
+                self.lastRender = stamp
                 self.submit(index, to: graph)
             }
         }
@@ -285,6 +288,7 @@ final class PlaybackMixer {
             for track in tracks.values { track.discardPending() }
         } else {
             tracks.removeAll()
+            maxOutputGapMs = 0
         }
         retryAt = 0
         report("")

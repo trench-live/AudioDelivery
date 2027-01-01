@@ -95,6 +95,7 @@ struct ReceiverState: Equatable {
     var media: [String: RemoteTrack] = [:]
     var playback: [String: PlaybackStats] = [:]
     var outputMs = 0
+    var maxOutputGapMs = 0
     var sampledAt: TimeInterval = 0
 }
 
@@ -135,9 +136,10 @@ final class ReceiverService {
                 self.publish()
             }
         }
-        server.onPCM = { [weak self] id, sequence, pcm in
+        server.onPCM = { [weak self] id, sequence, pcm, progress in
             guard let self, self.state.enabled else { return }
-            self.mixer.push(id: id, sequence: sequence, pcm: pcm, volume: self.levels[id] ?? 100)
+            self.mixer.push(id: id, sequence: sequence, pcm: pcm, volume: self.levels[id] ?? 100,
+                            progress: progress)
         }
         server.onEnd = { [weak self] id in self?.mixer.remove(id: id) }
         mixer.onRoute = { [weak self] route in
@@ -226,7 +228,7 @@ final class ReceiverService {
               force || now - state.sampledAt >= 1 else { return }
         sampling = true
         let generation = sampleGeneration
-        mixer.snapshot { [weak self] tracks, outputMs in
+        mixer.snapshot { [weak self] tracks, outputMs, maxGap in
             self?.queue.async { [weak self] in
                 guard let self, self.sampleGeneration == generation else { return }
                 self.sampling = false
@@ -234,6 +236,7 @@ final class ReceiverService {
                 self.state.streams = self.server.streamStats
                 self.state.playback = tracks
                 self.state.outputMs = outputMs
+                self.state.maxOutputGapMs = maxGap
                 self.state.sampledAt = self.now
                 self.publish()
             }
@@ -310,6 +313,7 @@ final class ReceiverService {
         state.streams.removeAll()
         state.playback.removeAll()
         state.outputMs = 0
+        state.maxOutputGapMs = 0
         state.sampledAt = 0
     }
 

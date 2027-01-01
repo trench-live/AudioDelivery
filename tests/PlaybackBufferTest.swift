@@ -74,6 +74,31 @@ struct PlaybackBufferTest {
         c.push(first, sequence: 24, at: 3.28)
         precondition(c.stats == PlaybackStats(bufferMs: 0, skipped: 2, stalls: 1))
 
+        // Two independent streams. After a gap, a stale repair must not make
+        // the second stream replay 115 ms of holes or stall the healthy one.
+        let steady = PlaybackBuffer(), burst = PlaybackBuffer()
+        for i in 0..<16 {
+            steady.push(first, sequence: i, at: 4)
+            burst.push(second, sequence: i, at: 4)
+        }
+        for i in 0..<40 {
+            let now = 4 + Double(i) * 0.005
+            steady.push(first, sequence: i + 16, at: now)
+            let mix = render([steady, burst], at: now)
+            if i > 16 { precondition(mix[1] == 0.5) }
+        }
+        precondition(burst.progress.firstUseful == 16)
+        burst.push(second, sequence: 40, at: 4.2)
+        burst.push(first, sequence: 16, at: 4.2)
+        for i in 41...58 { burst.push(second, sequence: i, at: 4.2) }
+        let joined = render([steady, burst], at: 4.2)
+        precondition(abs(joined[1] - 0.75) < 0.0001)
+        precondition(burst.stats.resyncs == 1 && burst.stats.skipped == 24)
+        precondition(burst.progress.firstUseful == 41 && burst.stats.bufferMs == 90)
+        precondition(steady.stats.stalls == 0 && steady.stats.skipped == 0)
+        burst.push(second, sequence: 39, at: 4.205)
+        precondition(burst.stats.bufferMs == 90)
+
         // Drain excess queued silence only. Never cut the nonzero packet after it.
         let d = PlaybackBuffer()
         let silence = packet(0, 0)

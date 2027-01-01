@@ -102,7 +102,7 @@ private struct SourceChallenge {
 /// All entry points and callbacks run on the receiver's serial network queue.
 /// The sender's handshake and media ports may differ, so use the host and verify every tag.
 final class ReceiverProtocol {
-    var onPCM: ((String, Int, Data) -> Void)?
+    var onPCM: ((String, Int, Data, PlaybackProgress) -> Void)?
     var onEnd: ((String) -> Void)?
     var onPairingChange: (() -> Void)?
     var onPairingError: ((String) -> Void)?
@@ -246,7 +246,7 @@ final class ReceiverProtocol {
         if packet.count == 992 || packet.count == 1016 || (packet.count == 21 && packet.first == 80) {
             for (id, session) in sessions where session.host == host && now - session.lastSeen <= 10 {
                 if session.accept(packet, now: now, reply: reply, deliver: { number, pcm in
-                    self.onPCM?(id, number, pcm)
+                    self.onPCM?(id, number, pcm, session.progress)
                 }) {
                     session.deck.flush(at: now, reply: reply)
                     return

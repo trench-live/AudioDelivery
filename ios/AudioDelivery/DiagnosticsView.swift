@@ -37,6 +37,7 @@ struct DiagnosticsView: View {
         VStack(alignment: .leading, spacing: 12) {
             Label(receiver.status, systemImage: "speaker.wave.2").font(.title3.bold()).foregroundStyle(accent)
             if !state.route.isEmpty { row("Аудиовыход", state.route) }
+            if state.maxOutputGapMs > 0 { row("Макс. интервал вывода", "\(state.maxOutputGapMs) мс") }
             if state.enabled && !state.addresses.isEmpty {
                 row("Поиск по сети", state.bonjourFailed ? "Недоступен" : "Включён")
             }
@@ -72,14 +73,20 @@ struct DiagnosticsView: View {
                 }
                 row("Пропущено при выводе", "\(audio.skipped)")
                 row("Пауз из-за нехватки данных", "\(audio.stalls)")
+                if audio.resyncs > 0 { row("Сбросов отставания", "\(audio.resyncs)") }
             }
             Divider()
             row("Принято фрагментов", "\(stream.received)")
             row("Из них восстановлено", "\(stream.recovered)")
+            if stream.requested > 0 { row("Запрошено повторов", "\(stream.requested)") }
             row("Колебания задержки", "\(stream.jitterMs) мс")
             row("Самый долгий разрыв", "\(stream.maxGapMs) мс")
+            if let gap = stream.senderGapMs, stream.maxGapMs >= 50 {
+                row("Интервал на отправителе", "\(gap) мс")
+                row("Пропусков между пакетами", "\(stream.gapPackets)")
+            }
             if stream.received > 0, let audio, audio.skipped > 0 || audio.stalls > 0 {
-                note("Часть звука не успела к воспроизведению. Попробуйте сократить расстояние до точки доступа.")
+                note("Часть звука не успела к воспроизведению. Счётчики относятся к текущему подключению.")
             }
         }.card()
     }

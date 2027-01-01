@@ -166,6 +166,26 @@ struct RemoteTrack: Equatable {
     }
 }
 
+/// Keep the thumb at the requested position while the sender is seeking.
+/// A fresh report near the target wins immediately, otherwise fall back to
+/// the real position after one normal two-second metadata refresh.
+struct SeekPreview {
+    let target: Int
+    let at: TimeInterval
+
+    func position(for track: RemoteTrack, at time: TimeInterval) -> Int? {
+        guard time < at + 2.5, track.info.supports(.seek) else { return nil }
+        func estimate(_ stamp: TimeInterval) -> Int {
+            let elapsed = track.info.playing ? Int(max(0, stamp - at) * 1000) : 0
+            return min(track.info.duration, target + elapsed)
+        }
+        if track.received >= at && abs(track.info.position - estimate(track.received)) < 1200 {
+            return nil
+        }
+        return estimate(time)
+    }
+}
+
 /// Commands go back on the next verified audio packet or heartbeat from that source.
 /// No stored sender port or open command server is needed.
 final class RemoteDeck {
@@ -173,6 +193,7 @@ final class RemoteDeck {
     private let id = UUID()
     private var state: RemoteTrack?
     private var pending: [(DeckCommand, TimeInterval)] = []
+    private var retry: (command: DeckCommand, bytes: Data, sent: TimeInterval)?
 
     init(key: SymmetricKey, transcript: String) {
         channel = MediaChannel(key: key, transcript: transcript)
@@ -188,23 +209,37 @@ final class RemoteDeck {
         if value == TrackInfo.clear {
             state = nil
             pending.removeAll()
+            retry = nil
         } else if let info = TrackInfo.parse(value) {
             state = RemoteTrack(session: id, info: info, received: time)
+            if let retry, !info.permits(retry.command) { self.retry = nil }
         }
         return true
     }
 
     func enqueue(_ command: DeckCommand, session: UUID, at time: TimeInterval) {
         guard id == session, current(at: time)?.info.permits(command) == true else { return }
+        retry = nil
         pending.removeAll { time - $0.1 > 1 || ($0.0.action == .seek && command.action == .seek) }
         if pending.count < 4 { pending.append((command, time)) }
     }
 
     func flush(at time: TimeInterval, reply: (Data) -> Void) {
+        if let retry, time - retry.sent >= 0.045 {
+            self.retry = nil
+            if time - retry.sent < 0.2 && current(at: time)?.info.permits(retry.command) == true {
+                reply(retry.bytes)
+            }
+        }
         guard !pending.isEmpty else { return }
         for (command, sent) in pending where time - sent <= 1 {
             if current(at: time)?.info.permits(command) == true,
-               let packet = channel.seal(command.encoded, as: .command) { reply(packet) }
+               let packet = channel.seal(command.encoded, as: .command) {
+                // Repeat a seek once using exactly the same serial and ciphertext.
+                // All senders reject duplicate serials before dispatching commands.
+                retry = command.action == .seek ? (command, packet, time) : nil
+                reply(packet)
+            }
         }
         pending.removeAll(keepingCapacity: true)
     }

@@ -63,16 +63,28 @@ private func testRemoteDeck() {
         deck.enqueue(DeckCommand.parse(bad)!, session: current.session, at: 2)
     }
     deck.flush(at: 2) { _ in fatalError("Unknown, stale or forbidden command") }
+    let thumb = SeekPreview(target: 34000, at: 2)
+    precondition(thumb.position(for: current, at: 3.5) == 35500)
+    precondition(thumb.position(for: current, at: 5) == nil)
+    let ack = RemoteTrack(session: current.session, info: TrackInfo.parse("7|33|34300|180000|||")!, received: 2.3)
+    precondition(thumb.position(for: ack, at: 2.4) == nil)
+    deck.enqueue(DeckCommand(track: 7, action: .seek, value: 500), session: current.session, at: 2)
     deck.enqueue(seek, session: current.session, at: 2)
     var commands: [Data] = []
     deck.flush(at: 2.4) { commands.append($0) }
     precondition(commands.count == 1 && sender.open(commands[0], as: .command) == seek.encoded)
-    precondition(sender.open(commands[0], as: .command) == nil)
+    deck.flush(at: 2.41) { _ in fatalError("Too early to retry") }
+    deck.flush(at: 2.46) { commands.append($0) }
+    precondition(commands.count == 2 && commands[0] == commands[1])
+    precondition(sender.open(commands[1], as: .command) == nil)
+    deck.flush(at: 2.52) { _ in fatalError("Excess seek retries") }
     precondition(deck.current(at: 7) == nil)
     _ = sender.seal(current.info.encoded, as: .info)
     let update = sender.seal(current.info.encoded, as: .info)!
     precondition(deck.accept(update, at: 8))
     deck.enqueue(seek, session: current.session, at: 8)
+    deck.flush(at: 8.01) { commands.append($0) }
+    deck.enqueue(seek, session: current.session, at: 8.02)
     precondition(deck.accept(sender.seal(TrackInfo.clear, as: .info)!, at: 8.1))
     deck.flush(at: 8.2) { _ in fatalError("Sent command after revocation") }
     precondition(deck.current(at: 8.2) == nil)
@@ -86,9 +98,9 @@ private func testStream() {
     var frames: [Int: Data] = [:]
     var replies: [Data] = []
     @discardableResult
-    func send(_ packet: Data) -> Bool {
+    func send(_ packet: Data, at time: TimeInterval = 1) -> Bool {
         replies.removeAll()
-        return stream.accept(packet, now: 1, reply: { replies.append($0) }, deliver: { n, pcm in
+        return stream.accept(packet, now: time, reply: { replies.append($0) }, deliver: { n, pcm in
             precondition(frames[n] == nil && pcm.count == 960)
             frames[n] = pcm
         })
@@ -118,14 +130,21 @@ private func testStream() {
     // Interleaved parity arrives first. Its third original later fills the gap.
     send(parity(base: 12, stride: 4, key: key))
     send(audio(12, key))
-    precondition(replies.contains(signed(Data([78, 0, 0, 0, 3, 0, 0, 1, 255]), key)))
-    send(audio(20, key))
+    precondition(replies.isEmpty)
+    send(audio(20, key), at: 1.01)
+    precondition(replies == [signed(Data([78, 0, 0, 0, 3, 0, 0, 0, 15]), key)])
+    precondition(stream.stats.requested == 4)
     precondition(frames[16] != nil)
     precondition(stream.stats.recovered == 2 && stream.stats.received == frames.count)
     precondition(stream.stats.lastSignal != nil)
-    send(audio(150, key))
-    precondition(!send(audio(19, key)))
-    precondition(send(audio(149, key)))
+    stream.progress.advance(to: 21)
+    send(audio(21, key), at: 1.06)
+    precondition(replies.isEmpty && stream.stats.requested == 4)
+    send(audio(150, key), at: 1.36)
+    precondition(replies.isEmpty && stream.stats.maxGapMs == 300)
+    precondition(stream.stats.senderGapMs == 645 && stream.stats.gapPackets == 128)
+    precondition(!send(audio(19, key), at: 1.36))
+    precondition(send(audio(149, key), at: 1.36))
     print("PASS: authenticated audio, probes, ACK, replay window, CTR vector, ADF1/ADF2 and NACK")
 }
 
@@ -343,7 +362,7 @@ struct IOSReceiverTest {
         var ended: [String] = []
         var played: [String] = []
         receiver.onEnd = { ended.append($0) }
-        receiver.onPCM = { id, _, _ in played.append(id) }
+        receiver.onPCM = { id, _, _, _ in played.append(id) }
         let keyA = a.connect(receiver, link: first, mode: "play")
         let keyB = b.connect(receiver, link: second, mode: "play")
         precondition(ended.isEmpty && receiver.sources.allSatisfy { $0.connected })

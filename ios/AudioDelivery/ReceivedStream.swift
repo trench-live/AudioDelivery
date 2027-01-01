@@ -8,6 +8,9 @@ struct StreamStats: Equatable {
     var recovered = 0
     var jitterMs = 0
     var maxGapMs = 0
+    var senderGapMs: Int?
+    var gapPackets = 0
+    var requested = 0
     var lastSignal: TimeInterval?
 }
 
@@ -16,12 +19,14 @@ final class ReceivedStream {
     let host: String
     let transcript: String
     let deck: RemoteDeck
+    let progress = PlaybackProgress()
     private(set) var lastSeen: TimeInterval
     private(set) var lastAudio: TimeInterval?
     private(set) var stats = StreamStats()
     private static let silence = Data(count: 960)
     private var lastArrival: TimeInterval?
     private var lastSent: UInt64 = 0
+    private var lastSequence = -1
     private var jitter: Double = 0
 
     private let encryptionKey: Data
@@ -39,7 +44,7 @@ final class ReceivedStream {
     private struct Retry {
         var number = -1
         var attempts = 0
-        var last: TimeInterval = 0
+        var after: TimeInterval = 0
     }
 
     private var retries = Array(repeating: Retry(), count: ReceivedStream.history)
@@ -131,7 +136,11 @@ final class ReceivedStream {
             }
             if let lastArrival {
                 let gap = max(0, now - lastArrival) * 1000
-                stats.maxGapMs = max(stats.maxGapMs, Int(gap.rounded()))
+                if Int(gap.rounded()) > stats.maxGapMs {
+                    stats.maxGapMs = Int(gap.rounded())
+                    stats.senderGapMs = lastSent > 0 && sent >= lastSent ? Int(clamping: sent - lastSent) : nil
+                    stats.gapPackets = max(0, n - lastSequence - 1)
+                }
                 // After a stall the player starts a fresh queue. Don't request
                 // an entire window of audio it has already discarded.
                 if gap > 400 { firstMissing = n }
@@ -142,6 +151,7 @@ final class ReceivedStream {
                 }
             }
             lastSent = sent
+            lastSequence = n
             lastArrival = now
         }
         received[slot] = n
@@ -215,29 +225,34 @@ final class ReceivedStream {
         _ = acceptAudio(restored, number: n, now: now, recovered: true, reply: reply, deliver: deliver)
     }
 
-    /// Match the sender's 640 ms history. Never request more than twelve datagrams
-    /// in one NACK or more than two retries of an individual packet.
+    /// Let reordered originals arrive first. Bound bursts of repairs, especially
+    /// when several senders share a congested wireless link.
     private func requestMissing(now: TimeInterval, reply: (Data) -> Void) {
         guard firstMissing >= 0, firstMissing < highest, now >= requestAfter else { return }
+        // Don't request history after a render or a jump to live playback.
+        // The largest target pre-roll is 28 packets. Leave two frames for transit.
+        let floor = progress.firstUseful
+        let start = max(firstMissing, highest - 28, floor > 0 ? floor + 2 : 0)
+        guard start < highest else { return }
         var base = -1
         var mask: UInt32 = 0
-        // The player bounds its queue to 64 packets. Prioritise holes it can
-        // still fill instead of spending the retransmit budget on stale data.
-        for n in max(firstMissing, highest - 63)..<highest {
-            if base >= 0 && n - base >= 32 { break }
+        for n in start..<highest {
             let slot = n % Self.history
             if received[slot] == n { continue }
-            if retries[slot].number != n { retries[slot] = Retry(number: n) }
-            if retries[slot].attempts >= 2 { continue }
-            if retries[slot].attempts > 0 && now - retries[slot].last < 0.035 { continue }
+            if retries[slot].number != n {
+                retries[slot] = Retry(number: n, after: now + 0.006)
+                continue
+            }
+            guard retries[slot].attempts < 2, now >= retries[slot].after else { continue }
+            if mask.nonzeroBitCount >= 4 { break }
             if base < 0 { base = n }
             retries[slot].attempts += 1
-            retries[slot].last = now
+            retries[slot].after = now + 0.035
             mask |= UInt32(1) << (n - base)
-            if mask.nonzeroBitCount == 12 { break }
         }
         if base >= 0 {
-            requestAfter = now + 0.008
+            requestAfter = now + 0.015
+            stats.requested += mask.nonzeroBitCount
             reply(response(78, base, mask: mask)) // N
         }
     }

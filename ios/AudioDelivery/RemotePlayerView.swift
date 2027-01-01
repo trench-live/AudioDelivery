@@ -84,27 +84,32 @@ struct RemotePlayerView: View {
 private struct TrackPosition: View {
     let track: RemoteTrack
     let seek: (Int) -> Void
-    @State private var scrub: Double?
-    @State private var previewUntil: TimeInterval = 0
+    @State private var draft: Int?
+    @State private var preview: SeekPreview?
     @State private var dragging = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { _ in
             let now = ProcessInfo.processInfo.systemUptime
             let end = Double(track.info.duration)
-            let current = Double(track.position(at: now))
-            let value = min(end, (dragging || now < previewUntil) ? (scrub ?? current) : current)
+            let current = preview?.position(for: track, at: now) ?? track.position(at: now)
+            let value = min(end, Double(draft ?? current))
             VStack(spacing: 1) {
                 if track.info.supports(.seek) {
-                    Slider(value: Binding(get: { value }, set: { v in
-                        scrub = v
-                        if !dragging { commit(v) }
-                    }), in: 0...end, onEditingChanged: { editing in
-                        dragging = editing
-                        if !editing, let scrub { commit(scrub) }
-                    })
+                    Slider(value: Binding(get: { value }, set: { draft = Int($0.rounded()) }),
+                           in: 0...end, onEditingChanged: { dragging = $0 })
                     .accessibilityLabel("Позиция воспроизведения")
                     .accessibilityValue(clock(value))
+                    // A setter may run on either side of the editing callbacks.
+                    // Coalesce both orders, including taps and VoiceOver, into one seek.
+                    .task(id: dragging ? nil : draft) {
+                        guard !dragging, let target = draft else { return }
+                        do { try await Task.sleep(nanoseconds: 45_000_000) } catch { return }
+                        guard !Task.isCancelled, !dragging, draft == target else { return }
+                        draft = nil
+                        preview = SeekPreview(target: target, at: ProcessInfo.processInfo.systemUptime)
+                        seek(target)
+                    }
                 } else {
                     ProgressView(value: value, total: end).padding(.vertical, 9)
                 }
@@ -116,11 +121,6 @@ private struct TrackPosition: View {
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
         }
-    }
-
-    private func commit(_ value: Double) {
-        previewUntil = ProcessInfo.processInfo.systemUptime + 1
-        seek(Int(value.rounded()))
     }
 
     private func clock(_ ms: Double) -> String {
