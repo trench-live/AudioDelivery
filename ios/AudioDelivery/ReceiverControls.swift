@@ -26,6 +26,12 @@ final class ReceiverModel: ObservableObject {
         service.enable(enabled)
     }
 
+    func move(_ change: SourceMove) {
+        guard let reordered = change.applying(to: state.sources) else { return }
+        state.sources = reordered
+        service.move(change)
+    }
+
     var status: String {
         if !state.enabled { return "Приём выключен" }
         if !state.audioIssue.isEmpty { return "Ошибка воспроизведения" }
@@ -135,6 +141,15 @@ struct ReceiverControls: View {
                         removing = source
                     }
                 }
+                .reorderable()
+            }
+            .reorderContainer(for: ReceiverSource.self, isEnabled: state.sources.count > 1) { change in
+                let anchor: String?
+                switch change.destination.position {
+                case .before(let id): anchor = id
+                case .end: anchor = nil
+                }
+                model.move(SourceMove(ids: change.sources, before: anchor))
             }
             .confirmationDialog("Забыть источник?", isPresented: Binding(
                 get: { removing != nil }, set: { if !$0 { removing = nil } }

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct RemotePlayerView: View {
     let sourceID: String
@@ -86,7 +87,6 @@ private struct TrackPosition: View {
     let seek: (Int) -> Void
     @State private var draft: Int?
     @State private var preview: SeekPreview?
-    @State private var dragging = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -96,19 +96,20 @@ private struct TrackPosition: View {
             let value = min(end, Double(draft ?? current))
             VStack(spacing: 1) {
                 if track.info.supports(.seek) {
-                    Slider(value: Binding(get: { value }, set: { draft = Int($0.rounded()) }),
-                           in: 0...end, onEditingChanged: { dragging = $0 })
-                    .accessibilityLabel("Позиция воспроизведения")
-                    .accessibilityValue(clock(value))
-                    // A setter may run on either side of the editing callbacks.
-                    // Coalesce both orders, including taps and VoiceOver, into one seek.
-                    .task(id: dragging ? nil : draft) {
-                        guard !dragging, let target = draft else { return }
-                        do { try await Task.sleep(nanoseconds: 45_000_000) } catch { return }
-                        guard !Task.isCancelled, !dragging, draft == target else { return }
+                    PlaybackSlider(value: value, end: end, label: clock(value), draft: $draft) { target in
                         draft = nil
                         preview = SeekPreview(target: target, at: ProcessInfo.processInfo.systemUptime)
                         seek(target)
+                    }
+                    .frame(height: 36)
+                    .onDisappear {
+                        draft = nil
+                        preview = nil
+                    }
+                    .onChange(of: track) { _, latest in
+                        if preview?.position(for: latest, at: ProcessInfo.processInfo.systemUptime) == nil {
+                            preview = nil
+                        }
                     }
                 } else {
                     ProgressView(value: value, total: end).padding(.vertical, 9)
@@ -127,5 +128,76 @@ private struct TrackPosition: View {
         let sec = Int(ms) / 1000
         return sec >= 3600 ? String(format: "%d:%02d:%02d", sec / 3600, sec / 60 % 60, sec % 60)
                            : String(format: "%d:%02d", sec / 60, sec % 60)
+    }
+}
+
+/// Read the final position from the control itself, before the next timeline
+/// tick or metadata refresh can overwrite it. No deferred SwiftUI editing task.
+private struct PlaybackSlider: UIViewRepresentable {
+    let value: Double
+    let end: Double
+    let label: String
+    @Binding var draft: Int?
+    let commit: (Int) -> Void
+
+    func makeUIView(context: Context) -> Scrubber {
+        let slider = Scrubber()
+        slider.accessibilityLabel = "Позиция воспроизведения"
+        slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        slider.addTarget(slider, action: #selector(Scrubber.changed), for: .valueChanged)
+        return slider
+    }
+
+    func updateUIView(_ slider: Scrubber, context: Context) {
+        slider.onPreview = { draft = $0 }
+        slider.onCommit = { commit(min(Int(end), max(0, $0))) }
+        slider.accessibilityValue = label
+        guard !slider.scrubbing else { return }
+        slider.maximumValue = Float(end)
+        slider.value = Float(value)
+    }
+
+    final class Scrubber: UISlider {
+        var onPreview: ((Int?) -> Void)?
+        var onCommit: ((Int) -> Void)?
+        private(set) var scrubbing = false
+        private var position: Int { Int(value.rounded()) }
+
+        override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            scrubbing = true
+            let point = touch.location(in: self)
+            let track = trackRect(forBounds: bounds)
+            let thumb = thumbRect(forBounds: bounds, trackRect: track, value: value)
+            let previous = value
+            if track.width > thumb.width, !thumb.insetBy(dx: -6, dy: -10).contains(point) {
+                let part = (point.x - track.minX - thumb.width / 2) / (track.width - thumb.width)
+                value = maximumValue * Float(min(1, max(0, part)))
+            }
+            guard super.beginTracking(touch, with: event) else {
+                value = previous
+                scrubbing = false
+                return false
+            }
+            onPreview?(position)
+            return true
+        }
+
+        @objc func changed() {
+            if scrubbing { onPreview?(position) }
+            else { onCommit?(position) } // VoiceOver / keyboard
+        }
+
+        override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
+            super.endTracking(touch, with: event)
+            guard scrubbing else { return }
+            scrubbing = false
+            onCommit?(position)
+        }
+
+        override func cancelTracking(with event: UIEvent?) {
+            super.cancelTracking(with: event)
+            scrubbing = false
+            onPreview?(nil)
+        }
     }
 }

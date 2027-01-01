@@ -20,7 +20,7 @@ func newLinkID() -> String {
     UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
 }
 
-struct PairedSource: Codable {
+struct PairedSource: Codable, Identifiable {
     let id: String
     let name: String
     let secret: Data
@@ -30,6 +30,30 @@ struct PairedSource: Codable {
 struct SourceDirectory: Codable {
     let receiverID: String
     var pairs: [PairedSource]
+}
+
+/// Apply the same move to the displayed cards and the latest saved pairings.
+/// A new pairing can arrive during a drag, so never overwrite the directory
+/// with a snapshot of the view or use stale row numbers.
+struct SourceMove {
+    let ids: [String]
+    let before: String?
+
+    func applying<T: Identifiable>(to items: [T]) -> [T]? where T.ID == String {
+        let moving = Set(ids)
+        guard !moving.isEmpty, moving.count == ids.count else { return nil }
+        let byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        let selected = ids.compactMap { byID[$0] }
+        guard selected.count == ids.count else { return nil }
+        var result = items.filter { !moving.contains($0.id) }
+        if let before {
+            guard let index = result.firstIndex(where: { $0.id == before }) else { return nil }
+            result.insert(contentsOf: selected, at: index)
+        } else {
+            result.append(contentsOf: selected)
+        }
+        return result.map(\.id) == items.map(\.id) ? nil : result
+    }
 }
 
 protocol ReceiverStorage {

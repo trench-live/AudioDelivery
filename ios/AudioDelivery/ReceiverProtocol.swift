@@ -208,7 +208,7 @@ final class ReceiverProtocol {
             let index = try updated.replacementIndex(replacing, for: sender, active: Set(sessions.keys))
             updated.pairs[index] = sender
         } else {
-            updated.pairs.append(sender)
+            updated.pairs.insert(sender, at: 0)
         }
         try updated.validate()
         try storage.saveDirectory(PropertyListEncoder().encode(updated))
@@ -220,6 +220,13 @@ final class ReceiverProtocol {
         }
         offer = nil
         onPairingChange?()
+    }
+
+    func move(_ change: SourceMove) throws {
+        guard var updated = directory, let pairs = change.applying(to: updated.pairs) else { return }
+        updated.pairs = pairs
+        try storage.saveDirectory(PropertyListEncoder().encode(updated))
+        directory = updated
     }
 
     func forget(id: String) throws {

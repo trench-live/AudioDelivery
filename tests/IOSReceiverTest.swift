@@ -235,9 +235,25 @@ private func testRenewal() throws {
     let a = try first.pair(receiver, candidates: [])
     try receiver.setVolume(id: a, percent: 42)
     let b = try second.pair(receiver, candidates: [a])
+    precondition(receiver.sources.map(\.id) == [b, a])
     _ = second.connect(receiver, link: b, mode: "play")
+    try receiver.move(SourceMove(ids: [b], before: nil))
     let original = receiver.sources
-    precondition(original.count == 2 && original[1].connected)
+    precondition(original.map(\.id) == [a, b] && original[1].connected)
+    let restoredOrder = ReceiverProtocol(storage: storage)
+    try restoredOrder.load()
+    precondition(restoredOrder.sources.map(\.id) == [a, b])
+    storage.rejectWrite = true
+    // Cancelled, stale and unchanged moves must not even attempt a write.
+    try receiver.move(SourceMove(ids: [a], before: b))
+    try receiver.move(SourceMove(ids: [b], before: newLinkID()))
+    try receiver.move(SourceMove(ids: [newLinkID()], before: a))
+    try receiver.move(SourceMove(ids: [b], before: b))
+    do {
+        try receiver.move(SourceMove(ids: [b], before: a))
+        fatalError("Move unexpectedly persisted")
+    } catch { precondition(receiver.sources == original) }
+    storage.rejectWrite = false
     // Cancelled sender and late packets must not create a ghost or evict the previous pair.
     let abandoned = try replacement.pair(receiver, replacing: a, complete: false, candidates: [a])
     let nonce = randomKey(.bits128).base64EncodedString()
@@ -358,13 +374,18 @@ struct IOSReceiverTest {
         try original.setVolume(id: first, percent: 35)
         let receiver = ReceiverProtocol(storage: store)
         try receiver.load()
-        precondition(receiver.sources.map(\.volume) == [35, 100])
+        precondition(receiver.sources.map(\.id) == [second, first])
+        precondition(receiver.sources.map(\.volume) == [100, 35])
         var ended: [String] = []
         var played: [String] = []
         receiver.onEnd = { ended.append($0) }
         receiver.onPCM = { id, _, _, _ in played.append(id) }
         let keyA = a.connect(receiver, link: first, mode: "play")
         let keyB = b.connect(receiver, link: second, mode: "play")
+        precondition(receiver.sources.map(\.id) == [second, first])
+        try receiver.move(SourceMove(ids: [first], before: second))
+        precondition(receiver.sources.map(\.id) == [first, second])
+        precondition(receiver.sources.map(\.volume) == [35, 100])
         precondition(ended.isEmpty && receiver.sources.allSatisfy { $0.connected })
         receiver.handle(audio(0, keyA), host: b.host, now: 2) { _ in fatalError("Wrong host accepted") }
         receiver.handle(audio(0, keyA), host: a.host, now: 2) { _ in }
@@ -380,6 +401,6 @@ struct IOSReceiverTest {
         let reloaded = ReceiverProtocol(storage: store)
         try reloaded.load()
         precondition(reloaded.sources.map(\.id) == [second])
-        print("PASS: approved and rejected pairing, two senders, saved levels, expiry, revocation")
+        print("PASS: pairing, newest first, persistent reordering, two senders, levels, expiry, revocation")
     }
 }

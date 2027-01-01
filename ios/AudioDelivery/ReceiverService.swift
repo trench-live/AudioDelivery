@@ -271,6 +271,17 @@ final class ReceiverService {
         }
     }
 
+    func move(_ change: SourceMove) {
+        queue.async {
+            self.state.issue = ""
+            do { try self.server.move(change) }
+            catch { self.state.issue = error.localizedDescription }
+            // Reconcile the immediate UI move even on a failed or stale drop.
+            self.previous = nil
+            self.publish()
+        }
+    }
+
     func forget(_ id: String) {
         queue.async {
             self.state.issue = ""
