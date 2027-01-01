@@ -94,7 +94,10 @@ struct TrackInfo: Equatable {
 /// A separate, optional authenticated channel scoped to one play handshake.
 /// The audio/FEC packet sizes, sequence numbers and keys remain unchanged.
 final class MediaChannel {
-    enum Kind: String { case info = "ADM5", command = "ADC5" }
+    enum Kind: String {
+        case info = "ADM5", command = "ADC5"
+        case sourceName = "ADN1", receiverName = "ADN2"
+    }
     private let cipherKey: Data
     private let tagKey: SymmetricKey
     private var outgoing: UInt32 = 0

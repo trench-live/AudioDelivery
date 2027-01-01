@@ -19,6 +19,7 @@ final class ReceivedStream {
     let host: String
     let transcript: String
     let deck: RemoteDeck
+    let names: LiveNames
     let progress = PlaybackProgress()
     private(set) var lastSeen: TimeInterval
     private(set) var lastAudio: TimeInterval?
@@ -50,10 +51,12 @@ final class ReceivedStream {
     private var retries = Array(repeating: Retry(), count: ReceivedStream.history)
     private var requestAfter: TimeInterval = 0
 
-    init(host: String, key: SymmetricKey, transcript: String, now: TimeInterval) {
+    init(host: String, key: SymmetricKey, transcript: String, now: TimeInterval,
+         advertised: String = DeviceNames.encoded) {
         self.host = host
         self.transcript = transcript
         deck = RemoteDeck(key: key, transcript: transcript)
+        names = LiveNames(key: key, transcript: transcript, sender: false, advertised: advertised)
         lastSeen = now
         encryptionKey = mac(key, "enc|" + transcript)
         signingKey = SymmetricKey(data: mac(key, "mac|" + transcript))

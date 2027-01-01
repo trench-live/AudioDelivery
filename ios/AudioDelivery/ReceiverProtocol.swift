@@ -121,6 +121,11 @@ final class ReceiverProtocol {
     var receiverID: String? { directory?.receiverID }
     var streamStats: [String: StreamStats] { sessions.mapValues { $0.stats } }
 
+    func namesChanged() {
+        let current = label
+        for session in sessions.values { session.names.update(current) }
+    }
+
     func media(at time: TimeInterval) -> [String: RemoteTrack] {
         sessions.compactMapValues { $0.deck.current(at: time) }
     }
@@ -257,6 +262,7 @@ final class ReceiverProtocol {
         do {
             try storage.saveDirectory(PropertyListEncoder().encode(updated))
             directory = updated
+            onPairingChange?()
         } catch {
             // A cosmetic update can wait for the next connection. Don't stop playback.
             onPairingError?("Не удалось сохранить новое имя устройства.")
@@ -270,6 +276,16 @@ final class ReceiverProtocol {
                     self.onPCM?(id, number, pcm, session.progress)
                 }) {
                     session.deck.flush(at: now, reply: reply)
+                    if let update = session.names.packet(at: now) { reply(update) }
+                    return
+                }
+            }
+            return
+        }
+        if packet.starts(with: MediaChannel.Kind.sourceName.rawValue.utf8) {
+            for (id, session) in sessions where session.host == host && now - session.lastSeen <= 10 {
+                if let name = session.names.read(packet) {
+                    learnName(name, for: id)
                     return
                 }
             }
@@ -352,19 +368,21 @@ final class ReceiverProtocol {
                         return
                     }
                 }
+                let advertised = label
                 if fields[4] == "play" {
                     if challenge.finished {
                         guard sessions[id]?.transcript == challenge.transcript else { return }
                     } else {
                         end(id)
-                        sessions[id] = ReceivedStream(host: host, key: sender.key, transcript: challenge.transcript, now: now)
+                        sessions[id] = ReceivedStream(host: host, key: sender.key, transcript: challenge.transcript,
+                                                      now: now, advertised: advertised)
                     }
                 }
                 if let approval = challenge.approval { reply(approval); return }
                 let response: String
                 if let name = challenge.announcedName {
                     learnName(name, for: id)
-                    response = NameHandshake.reply(key: sender.key, transcript: challenge.transcript, label: label)
+                    response = NameHandshake.reply(key: sender.key, transcript: challenge.transcript, label: advertised)
                 } else {
                     response = "OK|" + mac(sender.key, "OK|" + challenge.transcript).base64EncodedString()
                 }

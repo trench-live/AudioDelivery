@@ -139,6 +139,7 @@ extension Data {
 
 final class AudioLink {
     let media: MediaChannel
+    let names: LiveNames
     private let encryptionKey: Data
     private let signingKey: SymmetricKey
     private var sequence: UInt32 = 0
@@ -161,8 +162,9 @@ final class AudioLink {
         repair.protect(packet, number: Int(sequence) - 1).map { signed($0) }
     }
 
-    init(pair: ReceiverPair, transcript: String) {
+    init(pair: ReceiverPair, transcript: String, advertised: String = DeviceNames.encoded) {
         media = MediaChannel(key: pair.key, transcript: transcript)
+        names = LiveNames(key: pair.key, transcript: transcript, sender: true, advertised: advertised)
         encryptionKey = mac(pair.key, "enc|" + transcript)
         signingKey = SymmetricKey(data: mac(pair.key, "mac|" + transcript))
     }
@@ -293,6 +295,7 @@ final class DeliveryClient {
     private var interface: LocalLAN?
     private var attemptedHosts = Set<String>()
     private var session: AudioLink?
+    private var helloLabel = ""
     private var expected: Reply?
     private var request = Data()
     private var deadline: TimeInterval = 0
@@ -315,7 +318,25 @@ final class DeliveryClient {
     }
 
     func namesChanged() {
-        queue.async { self.emit(.names(self.directory.summaries)) }
+        queue.async {
+            self.session?.names.update(DeviceNames.encoded)
+            self.emit(.names(self.directory.summaries))
+        }
+    }
+
+    private func learnName(_ name: String) {
+        guard var pair = playing, pair.name != name else { return }
+        pair.name = name
+        do {
+            try updateLibrary { book in
+                guard book.active?.link == pair.link else { throw DeliveryError("Приёмник изменился.") }
+                book.remember(pair)
+            }
+            playing = pair
+            emit(.names(directory.summaries))
+        } catch {
+            // A name can be refreshed on reconnect. Keep the active audio session.
+        }
     }
 
     func restore() {
@@ -595,6 +616,9 @@ final class DeliveryClient {
         }
         if let session = session {
             if session.expired(at: time) { retry("Связь с приёмником потеряна."); return }
+            if case .ready = socket.state, let packet = session.names.packet(at: time) {
+                socket.send(content: packet, completion: .idempotent)
+            }
             if time >= reportAt {
                 reportAt = time + 1
                 var stats = session.stats
@@ -633,7 +657,9 @@ final class DeliveryClient {
             if error != nil { self.retry("Соединение с приёмником прервано."); return }
             if let data = data {
                 if let session = self.session {
-                    if data.count >= 56, let body = session.media.open(data, as: .command),
+                    if data.starts(with: MediaChannel.Kind.receiverName.rawValue.utf8) {
+                        if let name = session.names.read(data) { self.learnName(name) }
+                    } else if data.count >= 56, let body = session.media.open(data, as: .command),
                        let command = DeckCommand.parse(body) {
                         self.emit(.command(command))
                     } else if session.acknowledge(data, at: self.now, resend: { packet in
@@ -657,7 +683,8 @@ final class DeliveryClient {
 
     private func hello(_ pair: ReceiverPair, mode: String, timeout: TimeInterval? = nil) {
         let nonce = randomKey(.bits128).base64EncodedString()
-        let prefix = "\(pair.link)|\(nonce)|\(mode)|\(NameHandshake.marker)\(DeviceNames.encoded)"
+        helloLabel = DeviceNames.encoded
+        let prefix = "\(pair.link)|\(nonce)|\(mode)|\(NameHandshake.marker)\(helloLabel)"
         let body = "H|" + prefix
         ask(body + "|" + mac(pair.key, body).base64EncodedString(),
             expecting: .challenge(pair, prefix: prefix, mode: mode), timeout: timeout ?? (mode == "pair" ? 45 : 4))
@@ -735,7 +762,9 @@ final class DeliveryClient {
                 playing = pair
                 if hasConnected { reconnections += 1 }
                 hasConnected = true
-                session = AudioLink(pair: pair, transcript: transcript)
+                session = AudioLink(pair: pair, transcript: transcript, advertised: helloLabel)
+                // A user may have changed the public name while waiting for approval.
+                session?.names.update(DeviceNames.encoded)
                 let items = directory.summaries
                 emit(.names(items))
                 emit(.connected(items.first { $0.id == pair.link } ?? pair.summary()))

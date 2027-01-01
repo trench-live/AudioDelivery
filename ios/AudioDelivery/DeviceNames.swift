@@ -97,3 +97,48 @@ enum NameHandshake {
         return DeviceNames.decode(fields[1])
     }
 }
+
+/// One independent channel per audio session. A rename must not advance
+/// the counters for player commands, track updates or audio.
+final class LiveNames {
+    private let channel: MediaChannel
+    private let outgoing: MediaChannel.Kind
+    private let incoming: MediaChannel.Kind
+    private var advertised: String
+    private var pending: Data?
+    private var due: TimeInterval = 0
+    private var attempt = 0
+    private static let delays: [TimeInterval] = [0.35, 0.65, 2]
+
+    init(key: SymmetricKey, transcript: String, sender: Bool, advertised: String) {
+        channel = MediaChannel(key: key, transcript: "names-v1|" + transcript)
+        outgoing = sender ? .sourceName : .receiverName
+        incoming = sender ? .receiverName : .sourceName
+        self.advertised = advertised
+    }
+
+    func update(_ label: String) {
+        guard label != advertised, let packet = channel.seal(label, as: outgoing) else { return }
+        advertised = label
+        pending = packet
+        due = 0
+        attempt = 0
+    }
+
+    // Repeat the same serial so only the newest change is applied, once.
+    func packet(at time: TimeInterval) -> Data? {
+        guard let pending, time >= due else { return nil }
+        if attempt < Self.delays.count {
+            due = time + Self.delays[attempt]
+            attempt += 1
+        } else {
+            self.pending = nil
+        }
+        return pending
+    }
+
+    func read(_ packet: Data) -> String? {
+        guard let label = channel.open(packet, as: incoming) else { return nil }
+        return DeviceNames.decode(label)
+    }
+}

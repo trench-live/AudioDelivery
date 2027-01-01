@@ -184,7 +184,10 @@ final class ReceiverService {
     }
 
     func namesChanged() {
-        queue.async { self.publish() }
+        queue.async {
+            self.server.namesChanged()
+            self.publish()
+        }
     }
 
     func enable(_ enabled: Bool) {

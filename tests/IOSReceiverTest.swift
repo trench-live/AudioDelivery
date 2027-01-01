@@ -225,6 +225,85 @@ private struct TestSender {
     }
 }
 
+private func testLiveNames() throws {
+    let key = SymmetricKey(data: Data((0..<32).map { UInt8($0) }))
+    let source = LiveNames(key: key, transcript: "media-test", sender: true, advertised: "")
+    let receiver = LiveNames(key: key, transcript: "media-test", sender: false, advertised: "")
+    // Same independent fixtures as Android and Windows.
+    let up = Data(base64Encoded: "QUROMQAAAAEAAQIDBAUGBwgJCgsMDQ4PKpueC7Jy0H/q+5Qbf4ksmX7UapxpfdMvHgOeAhd9zgjjROr6kEgRijDSQWr7M+jK")!
+    let down = Data(base64Encoded: "QUROMgAAAAEAAQIDBAUGBwgJCgsMDQ4PKpueC7Jy0H/q+5Qbf4ksmX7UapxpfdMvHgOeAhd9zgh3nfDpZO1gVGFMPh4QBSec")!
+    precondition(source.read(up) == nil && receiver.read(down) == nil)
+    precondition(source.read(down) == "Phone | 🎧" && receiver.read(up) == "Phone | 🎧")
+    precondition(source.read(down) == nil && receiver.read(up) == nil)
+
+    let storage = MemoryStorage()
+    let rx = ReceiverProtocol(storage: storage)
+    try rx.load()
+    func connect() throws -> (String, AudioLink) {
+        let sender = TestSender(host: "192.0.2.11")
+        let link = try sender.pair(rx)
+        let nonce = randomKey(.bits128).base64EncodedString()
+        let prefix = [link, nonce, "play", "N1:" + sender.label].joined(separator: "|")
+        let challenge = sender.request(rx, sender.authenticated("H|" + prefix))!
+        let salt = challenge.components(separatedBy: "|")[5]
+        let finish = sender.authenticated(["F", link, nonce, salt, "play"].joined(separator: "|"))
+        precondition(sender.request(rx, finish)?.hasPrefix("OKN|") == true)
+        let pair = ReceiverPair(name: "Speaker", host: sender.host, link: link, secret: sender.secret)
+        return (link, AudioLink(pair: pair, transcript: prefix + "|" + salt, advertised: sender.label))
+    }
+    let (a, first) = try connect()
+    let (b, second) = try connect()
+    try rx.setVolume(id: a, percent: 42)
+    DeviceNames.setAlias("Personal", for: a)
+    rx.namesChanged()
+    func send(_ packet: Data, at time: TimeInterval) -> Data? {
+        var update: Data?
+        rx.handle(packet, host: "192.0.2.11", now: time) {
+            if $0.starts(with: "ADN2".utf8) { update = $0 }
+        }
+        return update
+    }
+    precondition(send(first.ping(at: 1), at: 1) == nil)
+    first.names.update(Data("Old".utf8).base64EncodedString())
+    let old = first.names.packet(at: 1)!
+    first.names.update(Data("Телефон | 🎧".utf8).base64EncodedString())
+    let latest = first.names.packet(at: 1.1)!
+    var changed = latest
+    changed[30] ^= 1
+    _ = send(changed, at: 1.1)
+    precondition(rx.sources.last?.originalName == "Phone")
+    precondition(first.names.packet(at: 1.2) == nil)
+    let retry = first.names.packet(at: 1.5)!
+    precondition(retry == latest)
+    var changes = 0
+    rx.onPairingChange = { changes += 1 }
+    for update in [retry, old, latest] { _ = send(update, at: 1.5) }
+    precondition(changes == 1 && rx.sources.map(\.id) == [b, a])
+    precondition(rx.sources.last?.name == "Personal" && rx.sources.first?.originalName == "Phone")
+    precondition(rx.sources.last?.originalName == "Телефон | 🎧" && rx.sources.last?.volume == 42)
+    precondition(first.names.packet(at: 2.2) == latest && first.names.packet(at: 4.3) == latest)
+    precondition(first.names.packet(at: 8) == nil)
+    DeviceNames.setOwn("Машина")
+    rx.namesChanged()
+    let x = send(first.ping(at: 2), at: 2)!
+    let y = send(second.ping(at: 2), at: 2)!
+    precondition(first.names.read(y) == nil && second.names.read(x) == nil)
+    precondition(first.names.read(x) == "Машина" && second.names.read(y) == "Машина")
+    DeviceNames.setOwn("")
+    rx.namesChanged()
+    let reset = send(first.ping(at: 2.1), at: 2.1)!
+    precondition(first.names.read(reset) == DeviceNames.defaultName)
+    let pcm = Data(count: 960)
+    _ = send(try first.seal(pcm, at: 3), at: 3)
+    _ = send(try second.seal(pcm, at: 3), at: 3)
+    precondition(rx.playing(at: 3) == Set([a, b]))
+    DeviceNames.setAlias("", for: a)
+    let restored = ReceiverProtocol(storage: storage)
+    try restored.load()
+    precondition(restored.sources.last?.name == "Телефон | 🎧")
+    print("PASS: live names in both directions, multiple sources, retries, ordering, aliases and audio")
+}
+
 private func testNames() throws {
     let store = MemoryStorage()
     let rx = ReceiverProtocol(storage: store)
@@ -414,6 +493,7 @@ struct IOSReceiverTest {
     static func main() throws {
         defer { UserDefaults.standard.removePersistentDomain(forName: DeviceNames.testSuite) }
         try testNames()
+        try testLiveNames()
         try testUpgrade()
         try testRenewal()
         try testSender()
