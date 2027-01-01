@@ -122,6 +122,14 @@ final class ReceiverProtocol {
     var receiverID: String? { directory?.receiverID }
     var streamStats: [String: StreamStats] { sessions.mapValues { $0.stats } }
 
+    func media(at time: TimeInterval) -> [String: RemoteTrack] {
+        sessions.compactMapValues { $0.deck.current(at: time) }
+    }
+
+    func send(_ command: DeckCommand, to source: String, session: UUID, at time: TimeInterval) {
+        sessions[source]?.deck.enqueue(command, session: session, at: time)
+    }
+
     var sources: [ReceiverSource] {
         directory?.displaySources(active: Set(sessions.keys), storage: storage) ?? []
     }
@@ -239,7 +247,16 @@ final class ReceiverProtocol {
             for (id, session) in sessions where session.host == host && now - session.lastSeen <= 10 {
                 if session.accept(packet, now: now, reply: reply, deliver: { number, pcm in
                     self.onPCM?(id, number, pcm)
-                }) { return }
+                }) {
+                    session.deck.flush(at: now, reply: reply)
+                    return
+                }
+            }
+            return
+        }
+        if packet.starts(with: MediaChannel.Kind.info.rawValue.utf8) {
+            for session in sessions.values where session.host == host && now - session.lastSeen <= 10 {
+                if session.deck.accept(packet, at: now) { return }
             }
             return
         }

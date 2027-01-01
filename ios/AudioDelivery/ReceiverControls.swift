@@ -130,7 +130,7 @@ struct ReceiverControls: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Источники").font(.title2.bold())
                 ForEach(state.sources) { source in
-                    SourceControl(source: source, playing: state.playing.contains(source.id),
+                    SourceControl(source: source, playing: state.playing.contains(source.id), media: state.media[source.id],
                                   accent: accent, service: model.service) {
                         removing = source
                     }
@@ -158,6 +158,7 @@ struct ReceiverControls: View {
 private struct SourceControl: View {
     let source: ReceiverSource
     let playing: Bool
+    let media: RemoteTrack?
     let accent: Color
     let service: ReceiverService
     let forget: () -> Void
@@ -172,7 +173,7 @@ private struct SourceControl: View {
                     .frame(width: 25).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(source.name).font(.headline).lineLimit(2)
-                    Text(playing ? "Поток активен" : (source.connected ? "Подключено" : "Не в сети"))
+                    Text(status)
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -182,7 +183,14 @@ private struct SourceControl: View {
                     Image(systemName: "ellipsis.circle").font(.title2).frame(width: 44, height: 44)
                 }.accessibilityLabel("Настройки источника")
             }
+            if let media {
+                RemotePlayerView(sourceID: source.id, track: media, service: service, accent: accent)
+                    .id(media.session)
+                Divider()
+            }
             HStack {
+                Image(systemName: value == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.caption).foregroundStyle(.secondary).frame(width: 21).accessibilityHidden(true)
                 Slider(value: Binding(get: { value }, set: { newValue in
                     adjustment = newValue
                     service.volume(source.id, percent: Int(newValue))
@@ -196,5 +204,11 @@ private struct SourceControl: View {
             }
         }
         .card()
+    }
+
+    private var status: String {
+        guard source.connected else { return "Не в сети" }
+        if let media { return media.info.playing ? "Воспроизведение" : "Пауза" }
+        return playing ? "Название неизвестно" : "Подключено"
     }
 }

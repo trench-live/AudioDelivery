@@ -92,6 +92,7 @@ struct ReceiverState: Equatable {
     var networkIssue = ""
     var bonjourFailed = false
     var streams: [String: StreamStats] = [:]
+    var media: [String: RemoteTrack] = [:]
     var playback: [String: PlaybackStats] = [:]
     var outputMs = 0
     var sampledAt: TimeInterval = 0
@@ -203,6 +204,13 @@ final class ReceiverService {
             self.mixer.foreground()
             self.server.tick(now: self.now)
             self.checkNetwork()
+        }
+    }
+
+    func send(_ command: DeckCommand, to source: String, session: UUID) {
+        queue.async {
+            guard self.state.enabled else { return }
+            self.server.send(command, to: source, session: session, at: self.now)
         }
     }
 
@@ -363,6 +371,7 @@ final class ReceiverService {
         state.addresses = sockets.map { $0.lan.address }
         state.sources = server.sources
         state.playing = server.playing(at: now)
+        state.media = server.media(at: now)
         guard previous != state else { return }
         previous = state
         let snapshot = state

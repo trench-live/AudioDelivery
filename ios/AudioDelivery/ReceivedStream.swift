@@ -15,6 +15,7 @@ struct StreamStats: Equatable {
 final class ReceivedStream {
     let host: String
     let transcript: String
+    let deck: RemoteDeck
     private(set) var lastSeen: TimeInterval
     private(set) var lastAudio: TimeInterval?
     private(set) var stats = StreamStats()
@@ -47,6 +48,7 @@ final class ReceivedStream {
     init(host: String, key: SymmetricKey, transcript: String, now: TimeInterval) {
         self.host = host
         self.transcript = transcript
+        deck = RemoteDeck(key: key, transcript: transcript)
         lastSeen = now
         encryptionKey = mac(key, "enc|" + transcript)
         signingKey = SymmetricKey(data: mac(key, "mac|" + transcript))

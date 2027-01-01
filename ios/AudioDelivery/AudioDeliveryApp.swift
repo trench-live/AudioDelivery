@@ -30,11 +30,13 @@ final class SenderModel: ObservableObject {
     }
 
     private let client = DeliveryClient()
+    let music = MusicSharing()
     private var capture: ScreenAudio?
     private var capturing = false
 
     init() {
         client.onEvent = { [weak self] event in self?.update(event) }
+        music.publish = { [weak client] info, receiver in client?.publish(info, to: receiver) }
         client.restore()
     }
 
@@ -76,6 +78,7 @@ final class SenderModel: ObservableObject {
 
     func forget() {
         guard phase == .idle, let selected else { return }
+        music.forget(selected)
         error = nil
         phase = .loading
         client.forget(selected)
@@ -89,6 +92,7 @@ final class SenderModel: ObservableObject {
     }
 
     private func stop(_ message: String? = nil) {
+        music.stop()
         let current = capture
         capture = nil
         capturing = false
@@ -104,11 +108,15 @@ final class SenderModel: ObservableObject {
         case .ready(let items, let link):
             saved = items
             selected = link
+            music.select(link)
             phase = .idle
             digits = ""
             stats = SenderStats()
         case .metrics(let snapshot):
             stats = snapshot
+            music.refresh()
+        case .command(let command):
+            music.execute(command)
         case .renewalOffered(let device):
             phase = .idle
             renewal = device
@@ -116,12 +124,16 @@ final class SenderModel: ObservableObject {
             digits = String(value.prefix(3)) + " " + String(value.suffix(3))
             phase = .verifying
         case .connecting:
+            music.stop()
             if receiver != nil && phase != .idle { phase = .connecting }
         case .connected(let pair):
             guard phase == .connecting else { return }
             if let index = saved.firstIndex(where: { $0.id == pair.id }) { saved[index] = pair }
             if capture == nil { chooseSource() }
-            else { phase = capturing ? .waiting : .choosing }
+            else {
+                if capturing { music.start() }
+                phase = capturing ? .waiting : .choosing
+            }
         case .streaming:
             if capture != nil { phase = .playing }
         case .failed(let reason):
@@ -138,6 +150,7 @@ final class SenderModel: ObservableObject {
         audio.onStarted = { [weak self, weak audio] in
             guard let self, let audio, self.capture === audio else { return }
             self.capturing = true
+            self.music.start()
             if self.phase == .choosing { self.phase = .waiting }
         }
         audio.onStopped = { [weak self, weak audio] message in
@@ -318,6 +331,9 @@ private struct DeliveryView: View {
                     .accessibilityValue("\(Int(model.volume)) %")
             }
             .card()
+            if let receiver = model.receiver {
+                MusicPermissions(sharing: model.music, receiver: receiver)
+            }
             hint("В системном окне выберите весь экран. AudioDelivery отправляет только звук, без изображения и микрофона.")
         }
     }

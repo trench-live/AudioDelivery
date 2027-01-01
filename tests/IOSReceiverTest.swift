@@ -38,6 +38,47 @@ private func parity(base: Int, stride: Int, key: SymmetricKey) -> Data {
     return signed(packet, key)
 }
 
+private func testRemoteDeck() {
+    let root = SymmetricKey(data: Data((0..<32).map { UInt8($0) }))
+    let deck = RemoteDeck(key: root, transcript: "media-test")
+    let sender = MediaChannel(key: root, transcript: "media-test")
+    // Independent Python cryptography fixtures used by the desktop and Android tests.
+    let packet = Data(base64Encoded: "QURNNQAAAAEAAQIDBAUGBwgJCgsMDQ4PvwRmprEjwUZducgsJtzQkaPSQjod/TeZ2tnQjaHtUqcYueJ43A5VL6QtHqDGheDLw5F+Z8+DLJZhhiDHM+wqTsIXJWSf5rhi+vbzZM3Yd74=")!
+    let request = Data(base64Encoded: "QURDNQAAAAEAAQIDBAUGBwgJCgsMDQ4PBGreEmvKBDI2XhmstCPX6/lk5iJ85RpHflxjli/ewLI=")!
+    var changed = packet
+    changed[30] ^= 1
+    precondition(!deck.accept(changed, at: 1) && !deck.accept(request, at: 1))
+    precondition(deck.accept(packet, at: 1) && !deck.accept(packet, at: 2))
+    let current = deck.current(at: 2)!
+    precondition(current.position(at: 2) == 13000 && current.info.artist == "Artist")
+    precondition(current.info.title == "Тест | 🎧" && current.info.app == "Player")
+    precondition(TrackInfo.parse(current.info.encoded) == current.info)
+    precondition(TrackInfo.parse("1|99|0|0|||") == nil && TrackInfo.parse("1|1|0|0|*||") == nil)
+    let seek = DeckCommand(track: 7, action: .seek, value: 34000)
+    let reference = MediaChannel(key: root, transcript: "media-test")
+    precondition(reference.open(request, as: .command) == seek.encoded)
+    precondition(DeckCommand.parse("7|N|1") == nil && DeckCommand.parse("7|S|-1") == nil)
+    deck.enqueue(seek, session: UUID(), at: 2)
+    for bad in ["7|S|180001", "8|N|0", "7|P|0"] {
+        deck.enqueue(DeckCommand.parse(bad)!, session: current.session, at: 2)
+    }
+    deck.flush(at: 2) { _ in fatalError("Unknown, stale or forbidden command") }
+    deck.enqueue(seek, session: current.session, at: 2)
+    var commands: [Data] = []
+    deck.flush(at: 2.4) { commands.append($0) }
+    precondition(commands.count == 1 && sender.open(commands[0], as: .command) == seek.encoded)
+    precondition(sender.open(commands[0], as: .command) == nil)
+    precondition(deck.current(at: 7) == nil)
+    _ = sender.seal(current.info.encoded, as: .info)
+    let update = sender.seal(current.info.encoded, as: .info)!
+    precondition(deck.accept(update, at: 8))
+    deck.enqueue(seek, session: current.session, at: 8)
+    precondition(deck.accept(sender.seal(TrackInfo.clear, as: .info)!, at: 8.1))
+    deck.flush(at: 8.2) { _ in fatalError("Sent command after revocation") }
+    precondition(deck.current(at: 8.2) == nil)
+    print("PASS: media interoperability, permissions, stale targets, seek, expiry, revocation")
+}
+
 private func testStream() {
     let root = SymmetricKey(data: Data((0..<32).map { UInt8($0) }))
     let key = SymmetricKey(data: mac(root, "mac|test"))
@@ -284,6 +325,7 @@ struct IOSReceiverTest {
         precondition(hotspot.accepts(0xac140a02) && hotspot.accepts(0xac140a0e))
         precondition(!hotspot.accepts(hotspot.ip) && !hotspot.accepts(0xac140a00))
         precondition(!hotspot.accepts(0xac140a0f) && !hotspot.accepts(0xac140a12))
+        testRemoteDeck()
         testStream()
         let store = MemoryStorage()
         let original = ReceiverProtocol(storage: store)

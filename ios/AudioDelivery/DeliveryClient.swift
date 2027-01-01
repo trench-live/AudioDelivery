@@ -6,6 +6,7 @@ import CryptoKit
 import CommonCrypto
 
 enum DeliveryEvent {
+    case command(DeckCommand)
     case ready([SavedReceiver], String?)
     case metrics(SenderStats)
     case code(String)
@@ -136,6 +137,7 @@ extension Data {
 }
 
 final class AudioLink {
+    let media: MediaChannel
     private let encryptionKey: Data
     private let signingKey: SymmetricKey
     private var sequence: UInt32 = 0
@@ -159,6 +161,7 @@ final class AudioLink {
     }
 
     init(pair: ReceiverPair, transcript: String) {
+        media = MediaChannel(key: pair.key, transcript: transcript)
         encryptionKey = mac(pair.key, "enc|" + transcript)
         signingKey = SymmetricKey(data: mac(pair.key, "mac|" + transcript))
     }
@@ -379,6 +382,16 @@ final class DeliveryClient {
     }
 
     func stop() { perform { _ in } }
+
+    func publish(_ info: TrackInfo?, to receiver: String) {
+        queue.async { [weak self] in
+            guard let self, self.playing?.link == receiver, let link = self.session,
+                  let socket = self.connection, case .ready = socket.state,
+                  let packet = link.media.seal(info?.encoded ?? TrackInfo.clear, as: .info) else { return }
+            // Metadata is optional. Its delivery must never trigger an audio restart.
+            socket.send(content: packet, completion: .idempotent)
+        }
+    }
 
     func send(_ pcm: Data) {
         guard pcm.count == 960 else { return }
@@ -611,7 +624,10 @@ final class DeliveryClient {
             if error != nil { self.retry("Соединение с приёмником прервано."); return }
             if let data = data {
                 if let session = self.session {
-                    if session.acknowledge(data, at: self.now, resend: { packet in
+                    if data.count >= 56, let body = session.media.open(data, as: .command),
+                       let command = DeckCommand.parse(body) {
+                        self.emit(.command(command))
+                    } else if session.acknowledge(data, at: self.now, resend: { packet in
                         if self.inFlight < 16 { self.transmit(packet) }
                     }) { self.emit(.streaming) }
                 } else if data.count < 1024, let text = String(data: data, encoding: .ascii) {
