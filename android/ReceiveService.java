@@ -27,6 +27,7 @@ public class ReceiveService extends Service {
     volatile String status="Включаем приём…";
     volatile Request request;
     Devices sources;
+    private Devices.SharedName sharedName;
     private String receiverId;
     private Invite invite;
     private static class Invite {
@@ -46,7 +47,7 @@ public class ReceiveService extends Service {
         }
     }
     private static class Challenge {
-        String prefix,nonce,text;
+        String prefix,nonce,text,senderName,approval;
         long expires;
         boolean finished;
     }
@@ -72,6 +73,7 @@ public class ReceiveService extends Service {
         startForeground(3,notice());
         if(Stream.active){stopSelf();return START_NOT_STICKY;}
         sources=new Devices(this,"incoming-devices");
+        sharedName=new Devices.SharedName(this,null);
         receiverId=sources.prefs.getString("receiverId","");
         if(receiverId.isEmpty()){receiverId=id();sources.prefs.edit().putString("receiverId",receiverId).apply();}
         current=this;
@@ -81,6 +83,7 @@ public class ReceiveService extends Service {
     }
     public void onDestroy(){
         closed=true;if(current==this)current=null;
+        if(sharedName!=null)sharedName.close();
         DatagramSocket s=socket;if(s!=null)s.close();
         stopForeground(STOP_FOREGROUND_REMOVE);
         if(!Stream.active)QuickAccess.idle(this);
@@ -130,9 +133,10 @@ public class ReceiveService extends Service {
     String diagnostic(){
         StringBuilder text=new StringBuilder(status);
         boolean muted=mediaMuted();
+        List<String> ids=sources.ids();
         for(Map.Entry<String,IncomingAudio> entry:sessions.entrySet()){
             IncomingAudio source=entry.getValue();
-            text.append("\n").append(sources.info(entry.getKey()).optString("name")).append(" · ")
+            text.append("\n").append(sources.label(entry.getKey(),ids)).append(" · ")
                 .append(source.playbackStatus(now(),muted)).append("\n").append(source.inputDiagnostic(now())).append("\nВыход: ").append(source.output)
                 .append(" · перезапусков вывода: ").append(source.restarts)
                 .append(" · громкость источника: ").append(source.volume).append("%");
@@ -144,6 +148,17 @@ public class ReceiveService extends Service {
         if(!sources.prefs.contains("pc."+id))return;
         sources.prefs.edit().putInt("volume."+id,level).apply();
         IncomingAudio audio=sessions.get(id);if(audio!=null)audio.volume=level;
+    }
+    void control(String id,IncomingAudio expected,PlayerChannel.Command command){
+        commands.add(()->{
+            IncomingAudio live=sessions.get(id);
+            if(closed || live==null || live!=expected || live.controlAddress==null ||
+                    !live.track.fresh(now()) || !live.track.allows(command))return;
+            try{
+                byte[] packet=live.player.command(command);
+                socket.send(new DatagramPacket(packet,packet.length,live.controlAddress));
+            }catch(GeneralSecurityException|java.io.IOException ignored){}
+        });
     }
     void forget(String id){commands.add(()->{
         try{
@@ -222,8 +237,12 @@ public class ReceiveService extends Service {
                     boolean active=false;
                     for(Map.Entry<String,IncomingAudio> entry:sessions.entrySet()){
                         IncomingAudio audio=entry.getValue();
-                        if(time-audio.lastSeen>10000 || audio.failed())remove(entry.getKey());
-                        else if(audio.lastAudio!=0 && time-audio.lastAudio<2000)active=true;
+                        if(time-audio.lastSeen>10000 || audio.failed()){remove(entry.getKey());continue;}
+                        if(audio.lastAudio!=0 && time-audio.lastAudio<2000)active=true;
+                        if(audio.names!=null && audio.controlAddress!=null)try{
+                            byte[] update=audio.names.poll(sharedName.value,time);
+                            if(update!=null)udp.send(new DatagramPacket(update,update.length,audio.controlAddress));
+                        }catch(GeneralSecurityException|java.io.IOException ignored){}
                     }
                     updateWifi(active);
                 }
@@ -257,12 +276,15 @@ public class ReceiveService extends Service {
             for(IncomingAudio s:sessions.values()){
                 if(!p.getAddress().equals(s.host))continue;
                 if(audio && s.accept(data,seq)){
+                    // The handshake socket can differ from the live audio endpoint.
+                    if(s.controlAddress==null)s.controlAddress=p.getSocketAddress();
                     if(seq%40==0)send(p,s.reply((byte)75,seq));
                     byte[] request=s.requestMissing();
                     if(request!=null)send(p,request);
                     break;
                 }
                 if(!audio && s.acceptProbe(data,seq)){
+                    s.controlAddress=p.getSocketAddress();
                     send(p,s.reply((byte)81,seq));
                     if(s.needsCapability()){
                         send(p,s.reply(PacketRepair.INTERLEAVED_CAPABILITY,seq));
@@ -273,21 +295,45 @@ public class ReceiveService extends Service {
             }
             return;
         }
+        if(PlayerChannel.matches(data,len,PlayerChannel.SOURCE_NAME)){
+            for(Map.Entry<String,IncomingAudio> entry:sessions.entrySet()){
+                IncomingAudio s=entry.getValue();
+                if(s.names==null || !p.getAddress().equals(s.host))continue;
+                String name=DeviceNames.decode(s.names.receiveEncoded(data,len));
+                if(name==null)continue;
+                s.controlAddress=p.getSocketAddress();
+                sources.rememberVerified(entry.getKey(),entry.getKey(),null,name);
+                break;
+            }
+            return;
+        }
+        if(PlayerChannel.matches(data,len,PlayerChannel.MEDIA)){
+            for(IncomingAudio s:sessions.values()){
+                if(!p.getAddress().equals(s.host))continue;
+                PlayerChannel.Track track=s.player.receiveTrack(data,len,now());
+                if(track!=null){
+                    s.controlAddress=p.getSocketAddress();
+                    s.track=track;
+                    break;
+                }
+            }
+            return;
+        }
         if(len==0 || len>768)return;
         if(invite!=null && now()>=invite.expires)clearInvite();
         String body=new String(data,0,len,StandardCharsets.US_ASCII);
         String[] f=body.split("\\|",-1);
         if(f.length==2 && f[0].equals("NEAR") && f[1].length()==24){
-            reply(p,"PC|"+f[1]+"|"+receiverId+"|"+b64(Build.MODEL.getBytes(StandardCharsets.UTF_8)));return;
+            reply(p,"PC|"+f[1]+"|"+receiverId+"|"+DeviceNames.encode(Devices.ownName(this)));return;
         }
         if(f.length==4 && f[0].equals("JOIN") && f[1].equals(receiverId)){
             if(invite==null){
-                byte[] label=SecureLink.decode(f[3]);
-                if(label.length==0 || label.length>120 || SecureLink.decode(f[2]).length!=32)return;
-                Invite i=new Invite();i.id=id();i.name=new String(label,StandardCharsets.UTF_8);i.commitment=f[2];
+                String label=DeviceNames.decode(f[3]);
+                if(label==null || SecureLink.decode(f[2]).length!=32)return;
+                Invite i=new Invite();i.id=id();i.name=label;i.commitment=f[2];
                 KeyPairGenerator gen=KeyPairGenerator.getInstance("RSA");gen.initialize(2048);i.rsa=gen.generateKeyPair();
                 RSAPublicKey pub=(RSAPublicKey)i.rsa.getPublic();
-                i.offer=String.join("|","KEY",receiverId,b64(Build.MODEL.getBytes(StandardCharsets.UTF_8)),i.id,f[2],f[3],
+                i.offer=String.join("|","KEY",receiverId,DeviceNames.encode(Devices.ownName(this)),i.id,f[2],f[3],
                     b64(Nearby.random(16)),b64(unsigned(pub.getModulus())),b64(unsigned(pub.getPublicExponent())));
                 i.expires=now()+45000;invite=i;
             }
@@ -324,18 +370,29 @@ public class ReceiveService extends Service {
             String prefix=String.join("|",f[1],f[2],f[3],f[4]);
             if(ch==null || ch.expires<=now() || !ch.prefix.equals(prefix)){
                 ch=new Challenge();ch.prefix=prefix;ch.nonce=b64(Nearby.random(16));ch.text=prefix+"|"+ch.nonce;
+                if(f[4].startsWith(DeviceNames.VERSION)){
+                    ch.senderName=DeviceNames.decode(f[4].substring(DeviceNames.VERSION.length()));
+                    if(ch.senderName==null)return;
+                }
                 ch.expires=now()+5000;challenges.put(f[1],ch);
             }
             reply(p,"C|"+ch.text+"|"+signed(key,"C|"+ch.text));return;
         }
         if(ch==null || ch.expires<=now() || !ch.nonce.equals(f[3]) || !ch.prefix.startsWith(f[1]+"|"+f[2]+"|"+f[4]+"|"))return;
         if(pending && !finishPair())return;
+        String ownName=sharedName.value;
         if(f[4].equals("play")){
             if(!ch.finished){
-                IncomingAudio next=new IncomingAudio(key,ch.text,p.getAddress(),level(f[1]));
+                IncomingAudio next=new IncomingAudio(key,ch.text,p.getAddress(),level(f[1]),ch.senderName==null?null:ownName);
                 remove(f[1]);sessions.put(f[1],next);
             }else if(!sessions.containsKey(f[1]) || !sessions.get(f[1]).transcript.equals(ch.text))return;
         }
-        ch.finished=true;reply(p,"OK|"+signed(key,"OK|"+ch.text));
+        if(!ch.finished){
+            // Only a completed handshake updates the name. Never trust a discovery label.
+            ch.approval=DeviceNames.approval(key,ch.text,ownName,ch.senderName!=null);
+            if(ch.senderName!=null)sources.rememberVerified(f[1],f[1],null,ch.senderName);
+            ch.finished=true;
+        }
+        reply(p,ch.approval);
     }
 }

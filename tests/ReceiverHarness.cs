@@ -26,6 +26,38 @@ class Harness {
                 }
                 else if(cmd.StartsWith("has "))Console.WriteLine(Array.Exists(r.Devices(),d=>d.Id==cmd.Substring(4)));
                 else if(cmd=="count")Console.WriteLine(r.Devices().Length);
+                else if(cmd.StartsWith("own ")){
+                    r.SetLocalName(cmd=="own -"?null:DeviceNames.Decode(cmd.Substring(4)));
+                    Console.WriteLine("saved");
+                }
+                else if(cmd.StartsWith("alias ")){
+                    var fields=cmd.Split(' ');
+                    r.SetAlias(fields[1],fields[2]=="-"?null:DeviceNames.Decode(fields[2]));
+                    Console.WriteLine("saved");
+                }
+                else if(cmd.StartsWith("names ")){
+                    var source=Array.Find(r.Devices(),d=>d.Id==cmd.Substring(6));
+                    Console.WriteLine(Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(source.Name))+" "+
+                        Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(source.Label)));
+                }
+                else if(cmd=="order")Console.WriteLine(string.Join(" ",Array.ConvertAll(r.Devices(),d=>d.Id)));
+                else if(cmd=="reverse"){
+                    var snapshot=r.Devices();
+                    Array.Reverse(snapshot);
+                    Console.WriteLine(r.Reorder(snapshot));
+                }
+                else if(cmd=="duplicate"){
+                    var snapshot=r.Devices();
+                    snapshot[1]=snapshot[0];
+                    Console.WriteLine(r.Reorder(snapshot));
+                }
+                else if(cmd.StartsWith("player ") || cmd.StartsWith("seek ")){
+                    string[] fields=cmd.Split(' ');
+                    int position;
+                    var state=r.Player(fields[1],out position);
+                    if(fields[0]=="player")Console.WriteLine(state==null?"-":state.Title);
+                    else Console.WriteLine(state!=null && r.Command(fields[1],state,MediaState.Seek,34000));
+                }
                 else if(cmd.StartsWith("volume ")){var f=cmd.Split(' ');r.SetVolume(r.Devices()[int.Parse(f[1])].Id,int.Parse(f[2]));Console.WriteLine("set");}
                 else if(cmd.StartsWith("active "))Console.WriteLine(r.IsActive(r.Devices()[int.Parse(cmd.Substring(7))].Id));
                 else if(cmd=="state")Console.WriteLine(r.Status);

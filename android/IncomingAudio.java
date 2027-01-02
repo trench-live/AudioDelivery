@@ -12,6 +12,10 @@ import javax.crypto.spec.*;
 /** One authenticated stream and one media track. Android mixes the media tracks on the selected output. */
 final class IncomingAudio implements AutoCloseable {
     final InetAddress host;
+    final PlayerChannel player;
+    final PlayerChannel.Names names;
+    volatile PlayerChannel.Track track=PlayerChannel.Track.NONE;
+    java.net.SocketAddress controlAddress;
     final String transcript;
     long lastSeen=SystemClock.elapsedRealtime();
     volatile long lastAudio;
@@ -94,10 +98,12 @@ final class IncomingAudio implements AutoCloseable {
     private int next=-1;
     private volatile boolean closed;
     volatile int volume;
-    private Thread player;
+    private Thread renderer;
 
-    IncomingAudio(SecretKey key,String transcript,InetAddress host,int volume)throws Exception{
+    IncomingAudio(SecretKey key,String transcript,InetAddress host,int volume,String ownName)throws Exception{
         this.host=host;this.transcript=transcript;this.volume=volume;
+        player=new PlayerChannel(key,transcript,false);
+        names=ownName==null?null:new PlayerChannel.Names(key,transcript,false,ownName);
         aes=new SecretKeySpec(SecureLink.mac(key,"enc|"+transcript),"AES");
         mac.init(new SecretKeySpec(SecureLink.mac(key,"mac|"+transcript),"HmacSHA256"));
     }
@@ -201,7 +207,7 @@ final class IncomingAudio implements AutoCloseable {
             if(frames.lastKey()-oldest>=PacketRepair.HISTORY){
                 resumeAt(frames.ceilingKey(frames.lastKey()-reserveFrames+1));
             }
-            if(player==null){player=new Thread(this::play,"Incoming audio");player.start();}
+            if(renderer==null){renderer=new Thread(this::play,"Incoming audio");renderer.start();}
             frames.notifyAll();
         }
         return true;

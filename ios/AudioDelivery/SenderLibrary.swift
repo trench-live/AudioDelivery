@@ -6,19 +6,21 @@ struct SavedReceiver: Identifiable, Equatable {
     let id: String
     let receiverID: String?
     let name: String
+    let originalName: String
     let host: String
 }
 
 struct ReceiverPair: Codable {
-    let name: String
+    var name: String
     var host: String
     let link: String
     let secret: Data
     var receiverID: String? = nil
 
     var key: SymmetricKey { SymmetricKey(data: secret) }
-    var summary: SavedReceiver {
-        SavedReceiver(id: link, receiverID: receiverID, name: name, host: host)
+    func summary(label: String? = nil) -> SavedReceiver {
+        SavedReceiver(id: link, receiverID: receiverID, name: label ?? DeviceNames.alias(link) ?? name,
+                      originalName: name, host: host)
     }
 }
 
@@ -28,6 +30,11 @@ struct SenderLibrary: Codable {
     private(set) var pairs: [ReceiverPair] = []
     private(set) var selected: String?
     var active: ReceiverPair? { pairs.first { $0.link == selected } }
+
+    var summaries: [SavedReceiver] {
+        let labels = DeviceNames.labels(pairs.map { ($0.link, $0.name) })
+        return pairs.map { $0.summary(label: labels[$0.link]) }
+    }
 
     mutating func select(_ link: String) throws {
         guard pairs.contains(where: { $0.link == link }) else {

@@ -20,9 +20,9 @@ sealed class DesktopHost : IDisposable {
         this.window=window;this.receiver=receiver;
         this.reopen=ThreadPool.RegisterWaitForSingleObject(reopen,Reopen,null,Timeout.Infinite,false);
         publisher=new Bonjour.Publisher(receiver.PcId);
-        var menu=new ContextMenuStrip {Renderer=new MenuStyle(),ShowImageMargin=false,Font=new Font("Segoe UI",10),ForeColor=UI.Ink};
-        menu.Items.Add("Открыть AudioDelivery",null,(s,e)=>Open());
-        menu.Items.Add("Выйти",null,(s,e)=>{exiting=true;window.Close();});
+        var menu=new ActionMenu();
+        menu.Add("Открыть AudioDelivery","open",(s,e)=>Open());
+        menu.Add("Выйти","power",(s,e)=>{exiting=true;window.Close();},true);
         tray=new NotifyIcon {Icon=UI.Icon,Text="AudioDelivery",ContextMenuStrip=menu,Visible=true};
         tray.DoubleClick+=(s,e)=>Open();tray.BalloonTipClicked+=(s,e)=>Open();
         notices.Tick+=(s,e)=>{
@@ -62,15 +62,13 @@ sealed class DesktopHost : IDisposable {
             else key.DeleteValue("AudioDelivery",false);
         }}
     }
-    public static void Settings(Form owner){
-        using(var dialog=new UiWindow("Настройки",420,230)){
-            var start=new UiSwitch {Text="Автозапуск Windows",Checked=AutoStart,Location=new Point(24,72),Size=new Size(372,42),BackColor=UI.Paper};
-            var help=UI.Text("Запуск в трее",10);help.SetBounds(24,116,372,26);
-            var done=new UiButton {Text="Готово",Primary=true,DialogResult=DialogResult.OK};done.SetBounds(280,172,116,38);
-            dialog.Controls.Add(start);dialog.Controls.Add(help);dialog.Controls.Add(done);dialog.AcceptButton=done;
-            if(dialog.ShowDialog(owner)==DialogResult.OK && UI.Available(owner))
-                try{AutoStart=start.Checked;}catch(Exception e){UI.Error(owner,e.Message);}
-        }
+    public static void Settings(Form owner,Receiver receiver){
+        bool auto=AutoStart;
+        var start=new UiSwitch {Text="Автозапуск Windows",Checked=auto,BackColor=UI.Paper};
+        NameEditor.Edit(owner,start,Environment.MachineName,receiver.LocalName,value=>{
+            if((value??Environment.MachineName)!=receiver.LocalName)receiver.SetLocalName(value);
+            if(start.Checked!=auto)AutoStart=start.Checked;
+        });
     }
 
     public void Dispose(){

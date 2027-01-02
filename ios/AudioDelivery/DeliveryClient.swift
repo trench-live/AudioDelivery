@@ -6,7 +6,9 @@ import CryptoKit
 import CommonCrypto
 
 enum DeliveryEvent {
+    case command(DeckCommand)
     case ready([SavedReceiver], String?)
+    case names([SavedReceiver])
     case metrics(SenderStats)
     case code(String)
     case renewalOffered(NearbyReceiver)
@@ -136,6 +138,8 @@ extension Data {
 }
 
 final class AudioLink {
+    let media: MediaChannel
+    let names: LiveNames
     private let encryptionKey: Data
     private let signingKey: SymmetricKey
     private var sequence: UInt32 = 0
@@ -158,7 +162,9 @@ final class AudioLink {
         repair.protect(packet, number: Int(sequence) - 1).map { signed($0) }
     }
 
-    init(pair: ReceiverPair, transcript: String) {
+    init(pair: ReceiverPair, transcript: String, advertised: String = DeviceNames.encoded) {
+        media = MediaChannel(key: pair.key, transcript: transcript)
+        names = LiveNames(key: pair.key, transcript: transcript, sender: true, advertised: advertised)
         encryptionKey = mac(pair.key, "enc|" + transcript)
         signingKey = SymmetricKey(data: mac(pair.key, "mac|" + transcript))
     }
@@ -261,7 +267,7 @@ final class DeliveryClient {
 
     private enum Reply {
         case discovery(String)
-        case offer(id: String, name: String, secret: Data, commitment: String)
+        case offer(id: String, name: String, secret: Data, commitment: String, sentLabel: String)
         case wait(ReceiverPair, String)
         case challenge(ReceiverPair, prefix: String, mode: String)
         case approval(ReceiverPair, transcript: String, mode: String)
@@ -271,7 +277,6 @@ final class DeliveryClient {
     private let lock = NSLock()
     private var generation = 0
     private var operation = 0
-    private let label = Data("iPhone".utf8).base64EncodedString()
     private var connection: NWConnection?
     private var timer: DispatchSourceTimer?
     private var host = ""
@@ -290,6 +295,7 @@ final class DeliveryClient {
     private var interface: LocalLAN?
     private var attemptedHosts = Set<String>()
     private var session: AudioLink?
+    private var helloLabel = ""
     private var expected: Reply?
     private var request = Data()
     private var deadline: TimeInterval = 0
@@ -308,7 +314,29 @@ final class DeliveryClient {
     }
 
     private func ready() {
-        emit(.ready(directory.pairs.map(\.summary), directory.selected))
+        emit(.ready(directory.summaries, directory.selected))
+    }
+
+    func namesChanged() {
+        queue.async {
+            self.session?.names.update(DeviceNames.encoded)
+            self.emit(.names(self.directory.summaries))
+        }
+    }
+
+    private func learnName(_ name: String) {
+        guard var pair = playing, pair.name != name else { return }
+        pair.name = name
+        do {
+            try updateLibrary { book in
+                guard book.active?.link == pair.link else { throw DeliveryError("Приёмник изменился.") }
+                book.remember(pair)
+            }
+            playing = pair
+            emit(.names(directory.summaries))
+        } catch {
+            // A name can be refreshed on reconnect. Keep the active audio session.
+        }
     }
 
     func restore() {
@@ -321,9 +349,14 @@ final class DeliveryClient {
     private func updateLibrary(_ change: (inout SenderLibrary) throws -> Void) throws {
         // Never overwrite an unreadable Keychain item with an empty list.
         var next = try SenderLibrary.load()
+        let previous = next.pairs
         try change(&next)
         try next.save()
         directory = next
+        for old in previous where !next.pairs.contains(where: { $0.link == old.link }) {
+            let replacement = next.pairs.first { old.receiverID != nil && $0.receiverID == old.receiverID }
+            DeviceNames.retire(old.link, replacingWith: replacement?.link)
+        }
     }
 
     func select(_ link: String) {
@@ -379,6 +412,16 @@ final class DeliveryClient {
     }
 
     func stop() { perform { _ in } }
+
+    func publish(_ info: TrackInfo?, to receiver: String) {
+        queue.async { [weak self] in
+            guard let self, self.playing?.link == receiver, let link = self.session,
+                  let socket = self.connection, case .ready = socket.state,
+                  let packet = link.media.seal(info?.encoded ?? TrackInfo.clear, as: .info) else { return }
+            // Metadata is optional. Its delivery must never trigger an audio restart.
+            socket.send(content: packet, completion: .idempotent)
+        }
+    }
 
     func send(_ pcm: Data) {
         guard pcm.count == 960 else { return }
@@ -573,6 +616,9 @@ final class DeliveryClient {
         }
         if let session = session {
             if session.expired(at: time) { retry("Связь с приёмником потеряна."); return }
+            if case .ready = socket.state, let packet = session.names.packet(at: time) {
+                socket.send(content: packet, completion: .idempotent)
+            }
             if time >= reportAt {
                 reportAt = time + 1
                 var stats = session.stats
@@ -611,7 +657,12 @@ final class DeliveryClient {
             if error != nil { self.retry("Соединение с приёмником прервано."); return }
             if let data = data {
                 if let session = self.session {
-                    if session.acknowledge(data, at: self.now, resend: { packet in
+                    if data.starts(with: MediaChannel.Kind.receiverName.rawValue.utf8) {
+                        if let name = session.names.read(data) { self.learnName(name) }
+                    } else if data.count >= 56, let body = session.media.open(data, as: .command),
+                       let command = DeckCommand.parse(body) {
+                        self.emit(.command(command))
+                    } else if session.acknowledge(data, at: self.now, resend: { packet in
                         if self.inFlight < 16 { self.transmit(packet) }
                     }) { self.emit(.streaming) }
                 } else if data.count < 1024, let text = String(data: data, encoding: .ascii) {
@@ -632,7 +683,8 @@ final class DeliveryClient {
 
     private func hello(_ pair: ReceiverPair, mode: String, timeout: TimeInterval? = nil) {
         let nonce = randomKey(.bits128).base64EncodedString()
-        let prefix = "\(pair.link)|\(nonce)|\(mode)|\(label)"
+        helloLabel = DeviceNames.encoded
+        let prefix = "\(pair.link)|\(nonce)|\(mode)|\(NameHandshake.marker)\(helloLabel)"
         let body = "H|" + prefix
         ask(body + "|" + mac(pair.key, body).base64EncodedString(),
             expecting: .challenge(pair, prefix: prefix, mode: mode), timeout: timeout ?? (mode == "pair" ? 45 : 4))
@@ -644,8 +696,7 @@ final class DeliveryClient {
         switch expected {
         case .discovery(let nonce):
             guard fields.count == 4, fields[0] == "PC", fields[1] == nonce, validID(fields[2]),
-                  let bytes = Data(base64Encoded: fields[3]), (1...120).contains(bytes.count),
-                  String(data: bytes, encoding: .utf8) != nil,
+                  DeviceNames.decode(fields[3]) != nil,
                   requiredID == nil || fields[2] == requiredID else { return }
             if var pair = playing {
                 pair.receiverID = fields[2]
@@ -654,20 +705,21 @@ final class DeliveryClient {
             }
             if !renewing, var known = directory.pairs.first(where: { $0.receiverID == fields[2] }) {
                 known.host = host
-                verifyingSaved = NearbyReceiver(id: fields[2], name: known.name, host: host)
+                verifyingSaved = NearbyReceiver(id: fields[2], name: known.summary().name, host: host)
                 hello(known, mode: "pair", timeout: 5)
                 return
             }
             let secret = randomKey(.bits256)
             let commitment = Data(SHA256.hash(data: secret)).base64EncodedString()
+            let label = DeviceNames.encoded
             ask("JOIN|\(fields[2])|\(commitment)|\(label)",
-                expecting: .offer(id: fields[2], name: fields[3], secret: secret, commitment: commitment))
+                expecting: .offer(id: fields[2], name: fields[3], secret: secret, commitment: commitment, sentLabel: label))
 
-        case .offer(let id, let encodedName, let secret, let commitment):
+        case .offer(let id, let encodedName, let secret, let commitment, let label):
             guard fields.count == 9, fields[0] == "KEY", fields[1] == id, fields[2] == encodedName,
                   validID(fields[3]), fields[4] == commitment, fields[5] == label,
                   Data(base64Encoded: fields[6])?.count == 16,
-                  let bytes = Data(base64Encoded: encodedName), let name = String(data: bytes, encoding: .utf8),
+                  let name = DeviceNames.decode(encodedName),
                   let modulus = Data(base64Encoded: fields[7]), let exponent = Data(base64Encoded: fields[8])
             else { return }
             let cipher = try encryptSecret(secret, modulus: modulus, exponent: exponent)
@@ -690,9 +742,10 @@ final class DeliveryClient {
             ask(finish + "|" + mac(pair.key, finish).base64EncodedString(),
                 expecting: .approval(pair, transcript: transcript, mode: mode))
 
-        case .approval(let pair, let transcript, let mode):
-            guard fields.count == 2, fields[0] == "OK", authentic(fields[1], pair.key, "OK|" + transcript)
-            else { return }
+        case .approval(var pair, let transcript, let mode):
+            guard let name = NameHandshake.approvedName(fields, key: pair.key, transcript: transcript,
+                                                        previous: pair.name) else { return }
+            pair.name = name
             if mode == "pair" {
                 try updateLibrary { $0.remember(pair) }
                 reset()
@@ -702,14 +755,19 @@ final class DeliveryClient {
                 request = Data()
                 retries = 0
                 stopSearch()
-                if directory.active?.host != pair.host || directory.active?.receiverID != pair.receiverID {
+                if directory.active?.host != pair.host || directory.active?.receiverID != pair.receiverID
+                    || directory.active?.name != pair.name {
                     try updateLibrary { $0.remember(pair) }
                 }
                 playing = pair
                 if hasConnected { reconnections += 1 }
                 hasConnected = true
-                session = AudioLink(pair: pair, transcript: transcript)
-                emit(.connected(pair.summary))
+                session = AudioLink(pair: pair, transcript: transcript, advertised: helloLabel)
+                // A user may have changed the public name while waiting for approval.
+                session?.names.update(DeviceNames.encoded)
+                let items = directory.summaries
+                emit(.names(items))
+                emit(.connected(items.first { $0.id == pair.link } ?? pair.summary()))
             }
         }
     }

@@ -2,7 +2,6 @@ package local.audiodelivery;
 
 import android.content.Context;
 import android.net.*;
-import android.os.Build;
 import android.os.SystemClock;
 import java.net.*;
 import java.io.IOException;
@@ -20,7 +19,10 @@ final class SecureLink {
     static byte[] mac(SecretKey key,String s) throws GeneralSecurityException {
         Mac m=Mac.getInstance("HmacSHA256"); m.init(key); return m.doFinal(s.getBytes(StandardCharsets.UTF_8));
     }
+    final PlayerChannel player;
+    final PlayerChannel.Names names;
     final InetAddress peer;
+    volatile String receiverName;
     final LanRoute route;
     private final Cipher ctr=Cipher.getInstance("AES/CTR/NoPadding");
     private final SecretKeySpec aes;
@@ -63,7 +65,12 @@ final class SecureLink {
     }
     volatile long expires;
     SecureLink(SecretKey key,String transcript,InetAddress peer,LanRoute route) throws GeneralSecurityException {
-        this.peer=peer;this.route=route;
+        this(key,transcript,peer,route,null,null);
+    }
+    private SecureLink(SecretKey key,String transcript,InetAddress peer,LanRoute route,String receiverName,String ownName) throws GeneralSecurityException {
+        this.peer=peer;this.route=route;this.receiverName=receiverName;
+        player=new PlayerChannel(key,transcript,true);
+        names=ownName==null?null:new PlayerChannel.Names(key,transcript,true,ownName);
         aes=new SecretKeySpec(mac(key,"enc|"+transcript),"AES");
         tag.init(new SecretKeySpec(mac(key,"mac|"+transcript),"HmacSHA256"));
         ByteBuffer.wrap(packet).putInt(0x41443250);
@@ -125,8 +132,9 @@ final class SecureLink {
     static SecureLink connect(Context ctx,String link,String hints,SecretKey key,String mode,String receiverId) throws Exception {
         LanRoute route=new LanRoute(ctx.getSystemService(ConnectivityManager.class));
         byte[] nonce=new byte[16]; new SecureRandom().nextBytes(nonce);
-        String name=Build.MODEL.substring(0,Math.min(40,Build.MODEL.length()));
-        String prefix=link+"|"+B64.encodeToString(nonce)+"|"+mode+"|"+B64.encodeToString(name.getBytes(StandardCharsets.UTF_8));
+        String ownName=Devices.ownName(ctx);
+        String name=DeviceNames.VERSION+DeviceNames.encode(ownName);
+        String prefix=link+"|"+B64.encodeToString(nonce)+"|"+mode+"|"+name;
         String hello="H|"+prefix;
         hello+="|"+B64.encodeToString(mac(key,hello));
         try(DatagramSocket s=route.open(receiverId!=null);
@@ -153,8 +161,11 @@ final class SecureLink {
                 }
                 if(reply.getPort()!=PORT || reply.getLength()>600 || !route.contains(reply.getAddress())) continue;
                 String msg=new String(b,0,reply.getLength(),StandardCharsets.US_ASCII);
-                if(server!=null && reply.getAddress().equals(server) && msg.equals(expected))
-                    return new SecureLink(key,challenge,server,route);
+                if(server!=null && reply.getAddress().equals(server)){
+                    String verified=DeviceNames.verifiedName(key,challenge,msg);
+                    if(verified!=null || msg.equals(expected))return new SecureLink(key,challenge,server,route,verified,
+                        verified!=null && "play".equals(mode)?ownName:null);
+                }
                 if(!msg.startsWith("C|"+prefix+"|")) continue;
                 String[] f=msg.split("\\|",-1);
                 if(f.length!=7 || f[5].length()!=24) continue;

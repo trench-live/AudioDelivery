@@ -5,7 +5,7 @@ using System.Linq;
 using System.Threading;
 
 static class Diagnostics {
-    public const string Version="2.9.6";
+    public const string Version="0.5.6";
     static readonly object gate=new object();
     static readonly Queue<string> lines=new Queue<string>();
     static readonly string path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"AudioDelivery","events.log");

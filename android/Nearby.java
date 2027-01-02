@@ -2,7 +2,6 @@ package local.audiodelivery;
 
 import android.content.Context;
 import android.net.*;
-import android.os.Build;
 import android.os.SystemClock;
 import java.io.IOException;
 import java.net.*;
@@ -35,11 +34,10 @@ final class Nearby implements AutoCloseable {
     }
     public void close(){socket.close();}
     static byte[] random(int n){byte[] b=new byte[n];new SecureRandom().nextBytes(b);return b;}
-    static String text(String b){return new String(SecureLink.decode(b),StandardCharsets.UTF_8);}
     static class Pc {
         String id,name,host;
         InetAddress ip;
-        Pc(String[] f,InetAddress address){id=f[2];name=text(f[3]);ip=address;host=ip.getHostAddress();}
+        Pc(String[] f,InetAddress address){id=f[2];name=DeviceNames.decode(f[3]);ip=address;host=ip.getHostAddress();}
     }
     DatagramPacket receive(long until) throws IOException {
         socket.setSoTimeout((int)Math.max(1,until-SystemClock.elapsedRealtime()));
@@ -93,7 +91,7 @@ final class Nearby implements AutoCloseable {
                             !f[2].matches("[a-f0-9]{32}") || seen.size()>=48 || seen.contains(f[2]))continue;
                     Pc pc;
                     try{pc=new Pc(f,p.getAddress());}catch(IllegalArgumentException ignored){continue;}
-                    if(pc.name.trim().isEmpty())continue;
+                    if(pc.name==null)continue;
                     seen.add(pc.id);
                     found.accept(pc);
                     if(direct!=null)return;
@@ -127,10 +125,10 @@ final class Nearby implements AutoCloseable {
     Request begin(Pc pc) throws Exception {
         Request r=new Request();r.root=random(32);r.key=new SecretKeySpec(r.root,"HmacSHA256");
         String commitment=SecureLink.B64.encodeToString(MessageDigest.getInstance("SHA-256").digest(r.root));
-        String phone=SecureLink.B64.encodeToString(Build.MODEL.getBytes(StandardCharsets.UTF_8));
+        String phone=DeviceNames.encode(Devices.ownName(app));
         String offer=exchange(pc,"JOIN|"+pc.id+"|"+commitment+"|"+phone,"KEY|"+pc.id+"|");
         String[] f=offer.split("\\|",-1);
-        if(f.length!=9 || !text(f[2]).equals(pc.name) || !f[3].matches("[a-f0-9]{32}") || !f[4].equals(commitment) ||
+        if(f.length!=9 || !pc.name.equals(DeviceNames.decode(f[2])) || !f[3].matches("[a-f0-9]{32}") || !f[4].equals(commitment) ||
             !f[5].equals(phone) || SecureLink.decode(f[6]).length!=16)throw new IOException("Ответ приёмника изменился. Повторите подключение.");
         BigInteger modulus=new BigInteger(1,SecureLink.decode(f[7]));
         BigInteger exponent=new BigInteger(1,SecureLink.decode(f[8]));

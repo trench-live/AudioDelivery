@@ -1,5 +1,6 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.audiodelivery" android:versionCode="32" android:versionName="2.9.7">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.audiodelivery" android:versionCode="40" android:versionName="1.0.0">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="33"/>
+    <uses-feature android:name="android.hardware.microphone" android:required="false"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
@@ -17,6 +18,12 @@
         <activity android:name=".StartTransmission" android:exported="false"
             android:taskAffinity="local.audiodelivery.quickstart" android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <service android:name=".PlayerAccess" android:exported="false"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
+            <meta-data android:name="android.service.notification.default_filter_types" android:value=""/>
+            <meta-data android:name="android.service.notification.disabled_filter_types" android:value="conversations|alerting|ongoing|silent"/>
+        </service>
         <service android:name=".Stream" android:exported="false" android:foregroundServiceType="mediaProjection"/>
         <service android:name=".ReceiveService" android:exported="false" android:foregroundServiceType="mediaPlayback"/>
         <receiver android:name=".QuickAccess" android:exported="false">

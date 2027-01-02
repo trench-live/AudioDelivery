@@ -7,6 +7,11 @@ sealed class AudioSession : IDisposable {
     public long LastAudio,LastSeen;
     int lastProbe=-1;
     public int Volume;
+    readonly MediaChannel media;
+    readonly LiveDeviceNames names;
+    readonly IPAddress host;
+    IPEndPoint controller;
+    MediaState player;
     readonly Aes aes;
     readonly ICryptoTransform encrypt;
     readonly HMACSHA256 auth;
@@ -23,11 +28,40 @@ sealed class AudioSession : IDisposable {
     public string Summary {get{return "Пакеты: "+received+" · разрывы нумерации: "+gaps+" · переставлены: "+reordered+" · устарели: "+stale+"\n"+(output==null?"Вывод ещё не начат":"Буфер: "+output.BufferMs+" мс · очередь ≈ "+output.QueueMs+" мс\nПропуски на выводе: "+output.Missing+" · опоздали: "+output.Late+" · сбросы: "+output.Resets+" · отброшено: "+output.Discarded+" · перезапуски: "+output.Restarts);}}
     ulong seen;
     Output output;
-    public AudioSession(Device device,string transcript,long now,int volume){
+    public AudioSession(Device device,string transcript,long now,int volume,IPAddress host=null,string localName=null){
+        this.host=host;
+        media=new MediaChannel(device.Key,transcript,false);
+        names=new LiveDeviceNames(device.Key,transcript,false,localName);
         Transcript=transcript;LastAudio=LastSeen=now;Volume=volume;
         aes=Aes.Create();aes.Mode=CipherMode.ECB;aes.Padding=PaddingMode.None;
         aes.Key=Receiver.Mac(device.Key,"enc|"+transcript);encrypt=aes.CreateEncryptor();
         auth=new HMACSHA256(Receiver.Mac(device.Key,"mac|"+transcript));
+    }
+    public string ReadName(byte[] packet,IPEndPoint peer){
+        return peer.Address.Equals(host)?names.ReadName(packet):null;
+    }
+    public byte[] NameUpdate(string own,long now){
+        return names.TakePacket(own,now);
+    }
+    public bool Metadata(byte[] packet,IPEndPoint peer,long now){
+        if(!peer.Address.Equals(host))return false;
+        var state=media.ReadState(packet,now);
+        if(state==null)return false;
+        controller=peer;
+        player=state.Track>0?state:null;
+        return true;
+    }
+    public MediaState Player(long now){
+        if(player!=null && now-player.Received>=6000)player=null;
+        return player;
+    }
+    public bool SendCommand(long now,MediaState shown,int action,int value,Action<byte[],IPEndPoint> send){
+        var live=Player(now);
+        if(live==null || !live.SameTrack(shown))return false;
+        var command=media.Command(live,action,value);
+        if(command==null)return false;
+        send(command,controller);
+        return true;
     }
     public bool Accept(byte[] data,long now) {
         int seq=IPAddress.NetworkToHostOrder(BitConverter.ToInt32(data,12));

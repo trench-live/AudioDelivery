@@ -26,6 +26,12 @@ final class ReceiverModel: ObservableObject {
         service.enable(enabled)
     }
 
+    func move(_ change: SourceMove) {
+        guard let reordered = change.applying(to: state.sources) else { return }
+        state.sources = reordered
+        service.move(change)
+    }
+
     var status: String {
         if !state.enabled { return "Приём выключен" }
         if !state.audioIssue.isEmpty { return "Ошибка воспроизведения" }
@@ -50,6 +56,8 @@ private struct RoutePicker: UIViewRepresentable {
 struct ReceiverControls: View {
     @ObservedObject var model: ReceiverModel
     let accent: Color
+    let ownName: String
+    let rename: (ReceiverSource) -> Void
     @State private var removing: ReceiverSource?
     private var state: ReceiverState { model.state }
 
@@ -80,7 +88,7 @@ struct ReceiverControls: View {
                         Text("Автопоиск недоступен. Подключитесь по IP-адресу.")
                             .font(.subheadline).foregroundStyle(.secondary)
                     } else if state.playing.isEmpty {
-                        Text("Выберите этот iPhone на отправителе. Оставьте приложение открытым до начала воспроизведения.")
+                        Text("Выберите «\(ownName)» на отправителе. Оставьте приложение открытым до начала воспроизведения.")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                     DisclosureGroup("Адрес iPhone") {
@@ -130,11 +138,20 @@ struct ReceiverControls: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Источники").font(.title2.bold())
                 ForEach(state.sources) { source in
-                    SourceControl(source: source, playing: state.playing.contains(source.id),
-                                  accent: accent, service: model.service) {
+                    SourceControl(source: source, playing: state.playing.contains(source.id), media: state.media[source.id],
+                                  accent: accent, service: model.service, rename: { rename(source) }) {
                         removing = source
                     }
                 }
+                .reorderable()
+            }
+            .reorderContainer(for: ReceiverSource.self, isEnabled: state.sources.count > 1) { change in
+                let anchor: String?
+                switch change.destination.position {
+                case .before(let id): anchor = id
+                case .end: anchor = nil
+                }
+                model.move(SourceMove(ids: change.sources, before: anchor))
             }
             .confirmationDialog("Забыть источник?", isPresented: Binding(
                 get: { removing != nil }, set: { if !$0 { removing = nil } }
@@ -158,8 +175,10 @@ struct ReceiverControls: View {
 private struct SourceControl: View {
     let source: ReceiverSource
     let playing: Bool
+    let media: RemoteTrack?
     let accent: Color
     let service: ReceiverService
+    let rename: () -> Void
     let forget: () -> Void
     @State private var adjustment: Double?
 
@@ -172,17 +191,25 @@ private struct SourceControl: View {
                     .frame(width: 25).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(source.name).font(.headline).lineLimit(2)
-                    Text(playing ? "Поток активен" : (source.connected ? "Подключено" : "Не в сети"))
+                    Text(status)
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Menu {
+                    Button("Переименовать", systemImage: "pencil", action: rename)
                     Button("Забыть устройство", role: .destructive, action: forget)
                 } label: {
                     Image(systemName: "ellipsis.circle").font(.title2).frame(width: 44, height: 44)
                 }.accessibilityLabel("Настройки источника")
             }
+            if let media {
+                RemotePlayerView(sourceID: source.id, track: media, service: service, accent: accent)
+                    .id(media.session)
+                Divider()
+            }
             HStack {
+                Image(systemName: value == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.caption).foregroundStyle(.secondary).frame(width: 21).accessibilityHidden(true)
                 Slider(value: Binding(get: { value }, set: { newValue in
                     adjustment = newValue
                     service.volume(source.id, percent: Int(newValue))
@@ -196,5 +223,11 @@ private struct SourceControl: View {
             }
         }
         .card()
+    }
+
+    private var status: String {
+        guard source.connected else { return "Не в сети" }
+        if let media { return media.info.playing ? "Воспроизведение" : "Пауза" }
+        return playing ? "Название неизвестно" : "Подключено"
     }
 }

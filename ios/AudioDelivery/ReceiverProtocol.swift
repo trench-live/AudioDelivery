@@ -51,8 +51,7 @@ private struct PairingOffer {
 
     init?(host: String, receiver: String, label: String, request: String,
           fields: [String], key: SecKey, now: TimeInterval) {
-        guard let bytes = Data(base64Encoded: fields[3]), (1...120).contains(bytes.count),
-              let decoded = String(data: bytes, encoding: .utf8),
+        guard let name = DeviceNames.decode(fields[3]),
               let pub = SecKeyCopyPublicKey(key),
               let representation = SecKeyCopyExternalRepresentation(pub, nil) else { return nil }
         // The inverse of DeliveryClient.encryptSecret: PKCS#1 RSAPublicKey (2048 bits, 65537).
@@ -62,8 +61,6 @@ private struct PairingOffer {
         let modulus = der.subdata(in: 9..<265).base64EncodedString()
         let nonce = randomKey(.bits128).base64EncodedString()
         let link = newLinkID()
-        let name = decoded.components(separatedBy: .controlCharacters).joined().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return nil }
         self.host = host
         self.id = link
         self.request = request
@@ -94,22 +91,24 @@ private struct SourceChallenge {
     let prefix: String
     let nonce: String
     let finish: String
+    let announcedName: String?
     let expires: TimeInterval
-    var finished = false
+    var approval: Data?
+    var finished: Bool { approval != nil }
     var transcript: String { prefix + "|" + nonce }
 }
 
 /// All entry points and callbacks run on the receiver's serial network queue.
 /// The sender's handshake and media ports may differ, so use the host and verify every tag.
 final class ReceiverProtocol {
-    var onPCM: ((String, Int, Data) -> Void)?
+    var onPCM: ((String, Int, Data, PlaybackProgress) -> Void)?
     var onEnd: ((String) -> Void)?
     var onPairingChange: (() -> Void)?
     var onPairingError: ((String) -> Void)?
     private(set) var invite: ReceiverInvite?
     private let storage: ReceiverStorage
     private var directory: SourceDirectory?
-    private var label = ""
+    private var label: String { DeviceNames.encoded }
     private let keys = PairingKey()
     private var offer: PairingOffer?
     private var challenges: [String: SourceChallenge] = [:]
@@ -121,6 +120,19 @@ final class ReceiverProtocol {
 
     var receiverID: String? { directory?.receiverID }
     var streamStats: [String: StreamStats] { sessions.mapValues { $0.stats } }
+
+    func namesChanged() {
+        let current = label
+        for session in sessions.values { session.names.update(current) }
+    }
+
+    func media(at time: TimeInterval) -> [String: RemoteTrack] {
+        sessions.compactMapValues { $0.deck.current(at: time) }
+    }
+
+    func send(_ command: DeckCommand, to source: String, session: UUID, at time: TimeInterval) {
+        sessions[source]?.deck.enqueue(command, session: session, at: time)
+    }
 
     var sources: [ReceiverSource] {
         directory?.displaySources(active: Set(sessions.keys), storage: storage) ?? []
@@ -146,7 +158,7 @@ final class ReceiverProtocol {
             try storage.saveDirectory(PropertyListEncoder().encode(saved))
         }
         directory = saved
-        label = Data(("iPhone · " + saved.receiverID.prefix(4).uppercased()).utf8).base64EncodedString()
+        DeviceNames.useDefault(for: saved.receiverID)
     }
 
     func reset() {
@@ -200,7 +212,7 @@ final class ReceiverProtocol {
             let index = try updated.replacementIndex(replacing, for: sender, active: Set(sessions.keys))
             updated.pairs[index] = sender
         } else {
-            updated.pairs.append(sender)
+            updated.pairs.insert(sender, at: 0)
         }
         try updated.validate()
         try storage.saveDirectory(PropertyListEncoder().encode(updated))
@@ -208,10 +220,18 @@ final class ReceiverProtocol {
         if let replacing {
             storage.setVolume(sender.id, storage.volume(replacing))
             storage.setVolume(replacing, nil)
+            DeviceNames.retire(replacing, replacingWith: sender.id)
             challenges[replacing] = nil
         }
         offer = nil
         onPairingChange?()
+    }
+
+    func move(_ change: SourceMove) throws {
+        guard var updated = directory, let pairs = change.applying(to: updated.pairs) else { return }
+        updated.pairs = pairs
+        try storage.saveDirectory(PropertyListEncoder().encode(updated))
+        directory = updated
     }
 
     func forget(id: String) throws {
@@ -220,6 +240,7 @@ final class ReceiverProtocol {
         try storage.saveDirectory(PropertyListEncoder().encode(updated))
         directory = updated
         storage.setVolume(source.id, nil)
+        DeviceNames.retire(source.id)
         if offer?.id == id || offer?.replacing == id {
             if let pending = offer { challenges[pending.id] = nil }
             offer = nil
@@ -234,12 +255,45 @@ final class ReceiverProtocol {
         storage.setVolume(id, min(100, max(0, percent)))
     }
 
+    private func learnName(_ name: String, for id: String) {
+        guard var updated = directory, let index = updated.pairs.firstIndex(where: { $0.id == id }),
+              updated.pairs[index].name != name else { return }
+        updated.pairs[index] = PairedSource(id: id, name: name, secret: updated.pairs[index].secret)
+        do {
+            try storage.saveDirectory(PropertyListEncoder().encode(updated))
+            directory = updated
+            onPairingChange?()
+        } catch {
+            // A cosmetic update can wait for the next connection. Don't stop playback.
+            onPairingError?("Не удалось сохранить новое имя устройства.")
+        }
+    }
+
     func handle(_ packet: Data, host: String, now: TimeInterval, reply: (Data) -> Void) {
         if packet.count == 992 || packet.count == 1016 || (packet.count == 21 && packet.first == 80) {
             for (id, session) in sessions where session.host == host && now - session.lastSeen <= 10 {
                 if session.accept(packet, now: now, reply: reply, deliver: { number, pcm in
-                    self.onPCM?(id, number, pcm)
-                }) { return }
+                    self.onPCM?(id, number, pcm, session.progress)
+                }) {
+                    session.deck.flush(at: now, reply: reply)
+                    if let update = session.names.packet(at: now) { reply(update) }
+                    return
+                }
+            }
+            return
+        }
+        if packet.starts(with: MediaChannel.Kind.sourceName.rawValue.utf8) {
+            for (id, session) in sessions where session.host == host && now - session.lastSeen <= 10 {
+                if let name = session.names.read(packet) {
+                    learnName(name, for: id)
+                    return
+                }
+            }
+            return
+        }
+        if packet.starts(with: MediaChannel.Kind.info.rawValue.utf8) {
+            for session in sessions.values where session.host == host && now - session.lastSeen <= 10 {
+                if session.deck.accept(packet, at: now) { return }
             }
             return
         }
@@ -288,9 +342,16 @@ final class ReceiverProtocol {
                 if let saved = challenges[id], saved.prefix == prefix, saved.host == host, saved.expires > now {
                     challenge = saved
                 } else {
+                    var announced: String?
+                    if fields[4].hasPrefix(NameHandshake.marker) {
+                        guard let name = DeviceNames.decode(String(fields[4].dropFirst(NameHandshake.marker.count)))
+                        else { return }
+                        announced = name
+                    }
                     let nonce = randomKey(.bits128).base64EncodedString()
                     let finish = ["F", id, fields[2], nonce, fields[3]].joined(separator: "|")
-                    challenge = SourceChallenge(host: host, prefix: prefix, nonce: nonce, finish: finish, expires: now + 5)
+                    challenge = SourceChallenge(host: host, prefix: prefix, nonce: nonce, finish: finish,
+                                                announcedName: announced, expires: now + 5)
                     challenges[id] = challenge
                 }
                 let body = "C|" + challenge.transcript
@@ -307,17 +368,27 @@ final class ReceiverProtocol {
                         return
                     }
                 }
+                let advertised = label
                 if fields[4] == "play" {
                     if challenge.finished {
                         guard sessions[id]?.transcript == challenge.transcript else { return }
                     } else {
                         end(id)
-                        sessions[id] = ReceivedStream(host: host, key: sender.key, transcript: challenge.transcript, now: now)
+                        sessions[id] = ReceivedStream(host: host, key: sender.key, transcript: challenge.transcript,
+                                                      now: now, advertised: advertised)
                     }
                 }
-                challenges[id]?.finished = true
-                let tag = mac(sender.key, "OK|" + challenge.transcript).base64EncodedString()
-                reply(Data(("OK|" + tag).utf8))
+                if let approval = challenge.approval { reply(approval); return }
+                let response: String
+                if let name = challenge.announcedName {
+                    learnName(name, for: id)
+                    response = NameHandshake.reply(key: sender.key, transcript: challenge.transcript, label: advertised)
+                } else {
+                    response = "OK|" + mac(sender.key, "OK|" + challenge.transcript).base64EncodedString()
+                }
+                let approval = Data(response.utf8)
+                challenges[id]?.approval = approval
+                reply(approval)
             }
         default: break
         }

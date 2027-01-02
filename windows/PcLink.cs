@@ -10,10 +10,26 @@ using System.Collections.Generic;
 using System.Diagnostics;
 
 sealed class Destination {
-    public string Id,Name,Host,Link;
+    public string Id,Host,Link;
+    public volatile string Name,Alias;
+    public bool VerifiedName;
+    public volatile bool Duplicate;
+    public string Label {get{return Alias??Name;}}
     public byte[] Key;
     public volatile int GainDb;
-    public override string ToString(){return Name;}
+    // Both switches are opt-in and bound to this pairing, not just the host.
+    volatile int playerPolicy;
+    public int PlayerAccess {
+        get {return playerPolicy&3;}
+        set {if(value!=PlayerAccess)playerPolicy=unchecked((playerPolicy&~3)+4)|(value&3);}
+    }
+    public int PlayerGeneration {get{return playerPolicy;}}
+    public bool SharePlayer { get {return (PlayerAccess&1)!=0;} }
+    public bool AllowControls { get {return PlayerAccess==3;} }
+    public override string ToString(){return Duplicate?Label+" · "+Id.Substring(0,6):Label;}
+    public static void MarkDuplicates(IEnumerable<Destination> items){
+        foreach(var item in items)item.Duplicate=items.Any(d=>d!=item && d.Label==item.Label);
+    }
 }
 sealed class Destinations {
     readonly string path;
@@ -27,11 +43,22 @@ sealed class Destinations {
         if(!File.Exists(path))return;
         var data=ProtectedData.Unprotect(File.ReadAllBytes(path),null,DataProtectionScope.CurrentUser);
         using(var r=new BinaryReader(new MemoryStream(data)))
-            while(r.BaseStream.Position<r.BaseStream.Length)
-                Items.Add(new Destination {Id=r.ReadString(),Name=r.ReadString(),Host=r.ReadString(),Link=r.ReadString(),Key=r.ReadBytes(32)});
+            while(r.BaseStream.Position<r.BaseStream.Length){
+                var d=new Destination {Id=r.ReadString(),Name=r.ReadString(),Host=r.ReadString(),Link=r.ReadString(),Key=r.ReadBytes(32)};
+                d.Alias=DeviceNames.Read(AliasPath(d));
+                Items.Add(d);
+            }
+        Destination.MarkDuplicates(Items);
+    }
+    string AliasPath(Destination d){return DeviceNames.AliasPath(path,d.Id,false);}
+    public void SetAlias(Destination d,string value){
+        if(!Items.Contains(d))return;
+        d.Alias=DeviceNames.Save(AliasPath(d),value);
+        Destination.MarkDuplicates(Items);
     }
     public void Select(string id){Directory.CreateDirectory(Path.GetDirectoryName(selection));File.WriteAllText(selection,id);Selected=id;}
     public void SaveAddress(){
+        Destination.MarkDuplicates(Items);
         // The user cannot edit the destination list while its sender is running.
         // A failed preference write must not interrupt a verified audio session.
         try{Save();}
@@ -57,6 +84,33 @@ sealed class Destinations {
         if(d.GainDb==0)File.Delete(file);
         else File.WriteAllText(file,d.GainDb.ToString());
     }
+    string AccessFile(Destination d){
+        // A remote receiver selects its own link id. Bind the preference to
+        // the pairing key as well so re-pairing never inherits consent.
+        if(d.Key==null || d.Key.Length!=32)return null;
+        var binding=Receiver.Mac(d.Key,"player-access|"+d.Id+"|"+d.Link);
+        return Path.Combine(Path.GetDirectoryName(path),"player-"+BitConverter.ToString(binding,0,16).Replace("-","")+".txt");
+    }
+    public void ReadAccess(Destination d){
+        d.PlayerAccess=0;
+        var file=AccessFile(d);
+        if(!File.Exists(file))return;
+        var access=File.ReadAllText(file);
+        d.PlayerAccess=access=="3"?3:access=="1"?1:0;
+    }
+    public void SetAccess(Destination d,bool share,bool control){
+        int next=share?(control?3:1):0;
+        string file=AccessFile(d);
+        if(file==null)throw new IOException("Сопрягите устройство заново.");
+        // A revocation applies to this stream even if saving the preference fails.
+        d.PlayerAccess&=next;
+        if(next==0)File.Delete(file);
+        else File.WriteAllText(file,next.ToString());
+        d.PlayerAccess=next;
+    }
+    void ClearAccess(Destination d){
+        try{SetAccess(d,false,false);}catch(IOException){}catch(UnauthorizedAccessException){}
+    }
     void Save() {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         using(var data=new MemoryStream())using(var w=new BinaryWriter(data)){
@@ -67,12 +121,22 @@ sealed class Destinations {
     }
     public void Add(Destination d){
         var prior=Items.ToArray();
-        Items.RemoveAll(x=>x.Id==d.Id);Items.Add(d);
+        int index=Items.FindIndex(x=>x.Id==d.Id);
+        if(index<0)Items.Add(d);
+        else{
+            d.Alias=Items[index].Alias;
+            Items[index]=d;
+        }
         try{Save();}catch{Items.Clear();Items.AddRange(prior);throw;}
+        Destination.MarkDuplicates(Items);
+        foreach(var old in prior)if(old.Id==d.Id && old.Link!=d.Link)ClearAccess(old);
     }
     public void Forget(Destination d){
         Items.Remove(d);
         try{Save();}catch{Items.Add(d);throw;}
+        DeviceNames.Forget(AliasPath(d));
+        Destination.MarkDuplicates(Items);
+        ClearAccess(d);
         d.GainDb=0;
         try{SaveGain(d);}catch(IOException){}catch(UnauthorizedAccessException){}
     }
@@ -80,7 +144,11 @@ sealed class Destinations {
 sealed class PcLink : IDisposable {
     readonly UdpClient udp;
     readonly Func<bool> cancelled;
-    public PcLink(Func<bool> cancel=null){cancelled=cancel ?? (()=>false);udp=new UdpClient(AddressFamily.InterNetwork);udp.EnableBroadcast=true;udp.Client.ReceiveTimeout=500;}
+    readonly string encodedName;
+    public PcLink(Func<bool> cancel=null,string name=null){
+        encodedName=B(Encoding.UTF8.GetBytes(name??Environment.MachineName));
+        cancelled=cancel ?? (()=>false);udp=new UdpClient(AddressFamily.InterNetwork);udp.EnableBroadcast=true;udp.Client.ReceiveTimeout=500;
+    }
     public void Dispose(){udp.Close();}
     static string B(byte[] data){return Convert.ToBase64String(data);}
     static string Decode(string text){return Encoding.UTF8.GetString(Convert.FromBase64String(text));}
@@ -179,17 +247,19 @@ sealed class PcLink : IDisposable {
             Guid id;
             if(f.Length!=4 || f[0]!="PC" || f[1]!=nonce || f[2]==self ||
                 !Guid.TryParseExact(f[2],"N",out id) || f[3].Length==0 || f[3].Length>160)return false;
-            try{found[f[2]]=new Destination {Id=f[2],Name=Decode(f[3]),Host=source.Address.ToString()};}
-            catch(FormatException){return false;}
+            var name=DeviceNames.Decode(f[3],true);
+            if(name==null)return false;
+            found[f[2]]=new Destination {Id=f[2],Name=name,Host=source.Address.ToString()};
             return direct!=null;
         });
+        Destination.MarkDuplicates(found.Values);
         return found.Values.ToArray();
     }
-    string Exchange(IPAddress ip,string message,string prefix) {
+    string Exchange(IPAddress ip,string message,string prefix,Func<string,bool> valid=null) {
         for(int i=0;i<4;i++){
             Send(message,ip);var watch=Stopwatch.StartNew();
             while(watch.ElapsedMilliseconds<700){
-                try{IPEndPoint src;var reply=Read(out src);if(src.Address.Equals(ip)&&src.Port==Receiver.Port&&reply.StartsWith(prefix,StringComparison.Ordinal))return reply;}
+                try{IPEndPoint src;var reply=Read(out src);if(src.Address.Equals(ip)&&src.Port==Receiver.Port&&reply.StartsWith(prefix,StringComparison.Ordinal) && (valid==null || valid(reply)))return reply;}
                 catch(SocketException e){if(e.SocketErrorCode!=SocketError.TimedOut)throw;break;}
             }
         }
@@ -199,7 +269,7 @@ sealed class PcLink : IDisposable {
         d.Key=Receiver.RandomBytes(32);
         string commitment;
         using(var h=SHA256.Create())commitment=B(h.ComputeHash(d.Key));
-        string name=B(Encoding.UTF8.GetBytes(Environment.MachineName));
+        string name=encodedName;
         var peer=IPAddress.Parse(d.Host);
         string offer=Exchange(peer,"JOIN|"+d.Id+"|"+commitment+"|"+name,"KEY|"+d.Id+"|");
         var f=offer.Split('|');
@@ -220,8 +290,21 @@ sealed class PcLink : IDisposable {
         uint number=(uint)(mac[0]<<24|mac[1]<<16|mac[2]<<8|mac[3]);
         return (number%1000000).ToString("D6");
     }
+    internal static bool AcceptFinish(Destination d,string transcript,string reply){
+        if(reply.Length>210)return false;
+        var fields=reply.Split('|');
+        if(fields.Length==2 && fields[0]=="OK")
+            return fields[1]==B(Receiver.Mac(d.Key,"OK|"+transcript));
+        if(fields.Length!=3 || fields[0]!="OKN" ||
+            fields[2]!=B(Receiver.Mac(d.Key,"OKN|"+transcript+"|"+fields[1])))return false;
+        var peer=DeviceNames.Decode(fields[1],true);
+        if(peer==null)return false;
+        d.Name=peer;
+        d.VerifiedName=true;
+        return true;
+    }
     public string Connect(Destination d,string mode){
-        string prefix=d.Link+"|"+B(Receiver.RandomBytes(16))+"|"+mode+"|"+B(Encoding.UTF8.GetBytes(Environment.MachineName));
+        string prefix=d.Link+"|"+B(Receiver.RandomBytes(16))+"|"+mode+"|"+DeviceNames.Capability+encodedName;
         string hello="H|"+prefix;
         hello+="|"+B(Receiver.Mac(d.Key,hello));
         IPAddress direct=mode=="pair"?IPAddress.Parse(d.Host):null;
@@ -237,8 +320,7 @@ sealed class PcLink : IDisposable {
             string transcript=body.Substring(2);
             string finish="F|"+d.Link+"|"+f[2]+"|"+f[5]+"|"+mode;
             finish+="|"+B(Receiver.Mac(d.Key,finish));
-            string expected="OK|"+B(Receiver.Mac(d.Key,"OK|"+transcript));
-            if(Exchange(source.Address,finish,expected)!=expected)return false;
+            Exchange(source.Address,finish,"OK",answer=>AcceptFinish(d,transcript,answer));
             d.Host=source.Address.ToString();
             connected=transcript;
             return true;

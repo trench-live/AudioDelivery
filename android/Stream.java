@@ -13,10 +13,14 @@ public class Stream extends Service {
     static volatile int volumePercent=100;
     static volatile long captureQueueMs=-1;
     static volatile long sentFrames, captureResets, captureErrors, networkErrors, reconnects, lastAckAge;
-    static String diagnostic(){return "Состояние: "+status+"\nОчередь захвата ≈ "+(captureQueueMs<0?"нет данных":captureQueueMs+" мс")+"\nОтправлено пакетов: "+sentFrames+"\nСбросы захвата: "+captureResets+" · ошибки захвата: "+captureErrors+"\nОшибки сети: "+networkErrors+" · соединений: "+reconnects+"\nПоследнее подтверждение: "+(active?lastAckAge+" мс назад":"—")+"\nОчередь воспроизведения и пропуски — в журнале приёмника.";}
+    static volatile String lastSeek="—";
+    static String diagnostic(){return "Состояние: "+status+"\nОчередь захвата ≈ "+(captureQueueMs<0?"нет данных":captureQueueMs+" мс")+"\nОтправлено пакетов: "+sentFrames+"\nСбросы захвата: "+captureResets+" · ошибки захвата: "+captureErrors+"\nОшибки сети: "+networkErrors+" · соединений: "+reconnects+"\nПоследнее подтверждение: "+(active?lastAckAge+" мс назад":"—")+"\nПеремотка: "+lastSeek+"\nОчередь воспроизведения и пропуски — в журнале приёмника.";}
     static volatile String status="Готово к подключению";
     private volatile boolean closed;
     private volatile Transport transport;
+    private PlayerSender player;
+    private Devices.SharedName sharedName;
+    Transport liveTransport(){return closed?null:transport;}
     private volatile AudioRecord recorder;
     private volatile long lastRead;
     private volatile boolean capturing;
@@ -33,7 +37,7 @@ public class Stream extends Service {
             this.link=link;socket=link.route.open();
             try{socket.setSoTimeout(300);}catch(Exception e){socket.close();throw e;}
         }
-        void send(byte[] b)throws Exception{socket.send(new DatagramPacket(b,b.length,link.peer,SecureLink.PORT));}
+        void send(byte[] b)throws java.io.IOException{socket.send(new DatagramPacket(b,b.length,link.peer,SecureLink.PORT));}
     }
     public IBinder onBind(Intent i){return null;}
     private void state(String value){
@@ -48,7 +52,8 @@ public class Stream extends Service {
         if(ReceiveService.current!=null || intent==null || !intent.hasExtra("grant")){stopSelf();return START_NOT_STICKY;}
         volumePercent=getSharedPreferences("audio",0).getInt("volume",100);
         sentFrames=captureResets=captureErrors=networkErrors=reconnects=lastAckAge=0;
-        Events.add(this,"Android 2.9.7 · начало трансляции");
+        lastSeek="—";
+        Events.add(this,"Android "+Events.version(this)+" · начало трансляции");
         status="Подключение…";startForeground(1,notification());getSystemService(NotificationManager.class).cancel(2);
         try {
             projection=getSystemService(MediaProjectionManager.class).getMediaProjection(Activity.RESULT_OK,intent.getParcelableExtra("grant"));
@@ -66,8 +71,11 @@ public class Stream extends Service {
             active=true;
             Devices devices=new Devices(this);String receiverId=devices.selected();
             org.json.JSONObject pc=devices.info(receiverId);
+            String linkId=pc.optString("link");
+            player=new PlayerSender(this,linkId);
+            sharedName=new Devices.SharedName(this,()->{synchronized(signal){signal.notifyAll();}});
             new Thread(()->connect(receiverId,pc),"Connection").start();
-            new Thread(this::receive,"Connection replies").start();
+            new Thread(()->receive(receiverId,linkId),"Connection replies").start();
             new Thread(this::capture,"Audio sender").start();
         }catch(Exception e){Events.add(this,"Ошибка запуска: "+e.getClass().getSimpleName());stopSelf();}
         return START_NOT_STICKY;
@@ -75,6 +83,7 @@ public class Stream extends Service {
     private void pause(long ms){synchronized(signal){if(!closed)try{signal.wait(ms);}catch(InterruptedException ignored){}}}
     private synchronized void drop(Transport t){
         if(transport!=t)return;transport=null;t.socket.close();
+        player.changed();
         if(awake!=null && awake.isHeld())awake.release();
         synchronized(signal){signal.notifyAll();}
     }
@@ -94,13 +103,10 @@ public class Stream extends Service {
                     Transport next=new Transport(link);
                     synchronized(this){if(closed || epoch!=generation){next.socket.close();continue;}transport=next;reconnects++;awake.acquire(15000);}
                     synchronized(signal){signal.notifyAll();}
+                    player.changed();
                     String verifiedHost=link.peer.getHostAddress();
                     hints=verifiedHost+","+pc.optString("hosts");failures=0;
-                    main.post(()->{
-                        if(closed || transport!=next)return;
-                        Devices saved=new Devices(this);
-                        if(id.equals(saved.info(receiverId).optString("link")))saved.rememberHost(receiverId,verifiedHost);
-                    });
+                    remember(next,receiverId,id);
                     state("Проверяем соединение…");
                 }catch(Exception e){
                     if(closed)return;
@@ -116,6 +122,10 @@ public class Stream extends Service {
                 long now=SystemClock.elapsedRealtime();lastAckAge=now-t.link.lastResponse;
                 if(now>t.link.expires){state("Восстанавливаем связь…");drop(t);continue;}
                 try{t.send(t.link.ping());}catch(Exception e){networkErrors++;drop(t);continue;}
+                if(t.link.names!=null)try{
+                    byte[] update=t.link.names.poll(sharedName.value,now);
+                    if(update!=null)t.send(update);
+                }catch(java.io.IOException|java.security.GeneralSecurityException ignored){}
                 if(now-t.link.lastResponse>2000)state("Восстанавливаем связь…");
                 else if(t.link.confirmed && t.link.expires>now+8500)state(!capturing?"Восстанавливаем звук…":t.link.audioConfirmed!=0 && now-t.link.audioConfirmed<2000?"Передаём звук":"Ждём подтверждения аудио");
                 synchronized(this){if(!closed && transport==t)awake.acquire(15000);}
@@ -125,13 +135,28 @@ public class Stream extends Service {
             }
         }
     }
-    private void receive(){
-        byte[] bytes=new byte[64];
+    private void remember(Transport live,String receiverId,String id){
+        main.post(()->{
+            if(closed || transport!=live)return;
+            // Read the latest value here in case an update overtook the handshake callback.
+            new Devices(this).rememberVerified(receiverId,id,live.link.peer.getHostAddress(),live.link.receiverName);
+        });
+    }
+    private void receive(String receiverId,String id){
+        byte[] bytes=new byte[1024];
         while(!closed){
             Transport t=transport;if(t==null){pause(5000);continue;}
             try{DatagramPacket p=new DatagramPacket(bytes,bytes.length);t.socket.receive(p);
                 if(!p.getAddress().equals(t.link.peer) || p.getPort()!=SecureLink.PORT)continue;
-                if(p.getLength()==25 && bytes[0]==78){
+                if(t.link.names!=null && PlayerChannel.matches(bytes,p.getLength(),PlayerChannel.RECEIVER_NAME)){
+                    String name=DeviceNames.decode(t.link.names.receiveEncoded(bytes,p.getLength()));
+                    if(name!=null && !name.equals(t.link.receiverName)){
+                        t.link.receiverName=name;
+                        remember(t,receiverId,id);
+                    }
+                }else if(PlayerChannel.matches(bytes,p.getLength(),PlayerChannel.COMMAND)){
+                    player.command(t,t.link.player.receiveCommand(bytes,p.getLength()));
+                }else if(p.getLength()==25 && bytes[0]==78){
                     byte[][] repeats=t.link.requestedAudio(bytes,p.getLength());
                     if(repeats!=null)for(byte[] packet:repeats)t.send(packet);
                 }else t.link.acceptAck(bytes,p.getLength());
@@ -183,6 +208,8 @@ public class Stream extends Service {
     }
     public void onDestroy(){
         closed=true;active=false;
+        if(sharedName!=null)sharedName.close();
+        if(player!=null)player.close();
         AudioRecord current=recorder;
         if(current!=null)try{current.stop();}catch(IllegalStateException ignored){}
         synchronized(this){Transport t=transport;if(t!=null)drop(t);if(awake!=null&&awake.isHeld())awake.release();}

@@ -9,9 +9,11 @@ using System.Diagnostics;
 using System.Collections.Generic;
 
 sealed class Device {
-    public string Id, Name;
+    public string Id;
+    public volatile string Name,Alias;
+    public string Label {get{return Alias??Name;}}
     public byte[] Key;
-    public override string ToString(){return Id.Substring(0,6)+" · "+Name;}
+    public override string ToString(){return Id.Substring(0,6)+" · "+Label;}
 }
 
 sealed class PairRequest {
@@ -22,9 +24,28 @@ sealed class PairRequest {
 sealed class Receiver : IDisposable {
     internal const int Port = 43781;
     readonly string file;
+    readonly string nameFile;
+    readonly string defaultName=Environment.MachineName;
+    volatile string customName;
+    public string LocalName {get{return customName??defaultName;}}
+    public void SetLocalName(string value){
+        var saved=DeviceNames.Save(nameFile,value);
+        // Keep the handshake reply and the session's initial name consistent.
+        lock(this)customName=saved;
+    }
+    string AliasPath(string id){return DeviceNames.AliasPath(file,id,true);}
+    public void SetAlias(string id,string value){
+        lock(this){
+            Device d;
+            if(devices.TryGetValue(id,out d))d.Alias=DeviceNames.Save(AliasPath(id),value);
+        }
+    }
     UdpClient udp;
     readonly int port;
     readonly Dictionary<string,Device> devices = new Dictionary<string,Device>();
+    // The existing protected file already encodes the order of its records.
+    // Keep that order separate from the lookup table used by the network loop.
+    List<Device> ordered = new List<Device>();
     readonly Stopwatch clock = Stopwatch.StartNew();
     internal readonly string PcId;
     Device invite,replacement;
@@ -50,6 +71,8 @@ sealed class Receiver : IDisposable {
     public volatile string Status = "Ожидание телефона";
     public Receiver(string path, int port) {
         file = path;
+        nameFile=Path.Combine(Path.GetDirectoryName(file),"display-name.dat");
+        customName=DeviceNames.Read(nameFile);
         this.port = port;
         PcId = Guid.NewGuid().ToString("N");
         if (File.Exists(file)) {
@@ -58,10 +81,12 @@ sealed class Receiver : IDisposable {
                 PcId = r.ReadString();
                 while (r.BaseStream.Position < r.BaseStream.Length) {
                     var d = new Device { Id=r.ReadString(), Name=r.ReadString(), Key=r.ReadBytes(32) };
+                    d.Alias=DeviceNames.Read(AliasPath(d.Id));
                     devices.Add(d.Id,d);
+                    ordered.Add(d);
                 }
             }
-        } else Save(); // DNS-SD must keep the same public ID even before the first pairing.
+        } else Save(ordered); // DNS-SD must keep the same public ID even before the first pairing.
         disabledFile=Path.Combine(Path.GetDirectoryName(file),"receive.disabled");
         receiving=!File.Exists(disabledFile);
         Status=IdleStatus;
@@ -104,17 +129,16 @@ sealed class Receiver : IDisposable {
             System.Threading.Monitor.PulseAll(this);
         }
     }
-    void Save(Device add=null,Device remove=null) {
+    void Save(List<Device> snapshot) {
         Directory.CreateDirectory(Path.GetDirectoryName(file));
         using (var mem = new MemoryStream()) using (var w = new BinaryWriter(mem)) {
             w.Write(PcId);
-            var snapshot=devices.Values.Where(d=>d!=remove);
-            if(add!=null)snapshot=snapshot.Concat(new[]{add});
             foreach (var d in snapshot) { w.Write(d.Id); w.Write(d.Name); w.Write(d.Key); }
             w.Flush();
             File.WriteAllBytes(file+".new",ProtectedData.Protect(mem.ToArray(),null,DataProtectionScope.CurrentUser));
             if (File.Exists(file)) File.Replace(file+".new",file,null);
             else File.Move(file+".new",file);
+            ordered=snapshot;
         }
     }
     internal static byte[] RandomBytes(int size) {
@@ -146,7 +170,7 @@ sealed class Receiver : IDisposable {
     }
     public Device[] Replacements(PairRequest displayed){
         lock(this)return displayed!=null && displayed==Pending
-            ? devices.Values.Where(CanReplace).ToArray() : new Device[0];
+            ? ordered.Where(CanReplace).ToArray() : new Device[0];
     }
     public void Decide(string displayed,bool allow) {
         var current=Pending;
@@ -176,7 +200,14 @@ sealed class Receiver : IDisposable {
         if(replacement!=null && !CanReplace(replacement))
             return FailPairing("Устройство уже подключилось или было удалено. Повторите сопряжение.");
         const string failed="Не удалось сохранить сопряжение. Проверьте доступ к папке приложения.";
-        try{Save(invite,replacement);}
+        var snapshot=new List<Device>(ordered);
+        if(replacement==null)snapshot.Insert(0,invite);
+        else snapshot[snapshot.IndexOf(replacement)]=invite;
+        try{
+            if(replacement!=null && replacement.Alias!=null)
+                invite.Alias=DeviceNames.Save(AliasPath(invite.Id),replacement.Alias);
+            Save(snapshot);
+        }
         catch(IOException){return FailPairing(failed);}
         catch(UnauthorizedAccessException){return FailPairing(failed);}
         catch(CryptographicException){return FailPairing(failed);}
@@ -190,24 +221,27 @@ sealed class Receiver : IDisposable {
     }
     void ClearRequest() {
         if(rsa!=null) rsa.Dispose();
-        if(invite!=null && !devices.ContainsKey(invite.Id))challenges.Remove(invite.Id);
+        if(invite!=null && !devices.ContainsKey(invite.Id)){
+            challenges.Remove(invite.Id);
+            if(invite.Alias!=null)DeviceNames.Forget(AliasPath(invite.Id));
+        }
         rsa=null; invite=null; commitment=null; request=null; offer=null; replacement=null;approved=false;
     }
     void Pairing(string[] f,IPEndPoint src) {
         if(commitment!=null && clock.ElapsedMilliseconds>=expires) ClearRequest();
-        string pcName=B64(Encoding.UTF8.GetBytes(Environment.MachineName));
+        string pcName=B64(Encoding.UTF8.GetBytes(LocalName));
         if(f.Length==2 && f[0]=="NEAR" && f[1].Length==24) {
             Reply("PC|"+f[1]+"|"+PcId+"|"+pcName,src); return;
         }
         if(f.Length==4 && f[0]=="JOIN" && f[1]==PcId && Convert.FromBase64String(f[2]).Length==32) {
             if(commitment==null) {
-                var label=Convert.FromBase64String(f[3]);
-                if(label.Length==0 || label.Length>120) return;
+                var label=DeviceNames.Decode(f[3],true);
+                if(label==null)return;
                 var provider=new CspParameters { Flags=CspProviderFlags.CreateEphemeralKey };
                 rsa=new RSACryptoServiceProvider(2048,provider);
                 var pub=rsa.ExportParameters(false);
                 commitment=f[2];
-                invite=new Device { Id=Guid.NewGuid().ToString("N"),Name=Encoding.UTF8.GetString(label) };
+                invite=new Device { Id=Guid.NewGuid().ToString("N"),Name=label };
                 offer=String.Join("|","KEY",PcId,pcName,invite.Id,commitment,f[3],
                     B64(RandomBytes(16)),B64(pub.Modulus),B64(pub.Exponent));
                 expires=clock.ElapsedMilliseconds+45000;
@@ -230,16 +264,28 @@ sealed class Receiver : IDisposable {
         }
         Reply("WAIT|"+B64(Mac(invite.Key,"wait|"+offer)),src);
     }
-    public Device[] Devices() { lock(this) return devices.Values.ToArray(); }
+    public Device[] Devices() { lock(this) return ordered.ToArray(); }
+    public bool Reorder(Device[] cards) {
+        lock(this) {
+            // A pairing can finish while the user is dragging. Never overwrite
+            // a new or replaced device with a stale snapshot from the UI.
+            if(cards.Length!=ordered.Count || !new HashSet<Device>(ordered).SetEquals(cards))return false;
+            if(!ordered.SequenceEqual(cards))Save(new List<Device>(cards));
+            return true;
+        }
+    }
     public void Forget(string id) {
         lock(this) {
             Device old;
             if (!devices.TryGetValue(id,out old)) return;
-            Save(null,old);
+            var snapshot=new List<Device>(ordered);
+            snapshot.Remove(old);
+            Save(snapshot);
             RemoveDevice(id);
         }
     }
     void RemoveDevice(string id){
+        DeviceNames.Forget(AliasPath(id));
         devices.Remove(id);
         levels.Remove(id);
         challenges.Remove(id);
@@ -261,6 +307,26 @@ sealed class Receiver : IDisposable {
         }
     }
     public bool IsActive(string id){lock(this){AudioSession s;return sessions.TryGetValue(id,out s) && clock.ElapsedMilliseconds-s.LastAudio<2000;}}
+    public MediaState Player(string id,out int position){
+        lock(this){
+            AudioSession session;
+            long now=clock.ElapsedMilliseconds;
+            var value=sessions.TryGetValue(id,out session)?session.Player(now):null;
+            position=value!=null?value.PositionAt(now):0;
+            return value;
+        }
+    }
+    public bool Command(string id,MediaState shown,int action,int value){
+        lock(this){
+            AudioSession session;
+            if(udp==null || !sessions.TryGetValue(id,out session))return false;
+            try{
+                return session.SendCommand(clock.ElapsedMilliseconds,shown,action,value,
+                    (bytes,peer)=>udp.Send(bytes,bytes.Length,peer));
+            }catch(SocketException){return false;}
+            catch(CryptographicException){return false;}
+        }
+    }
     public int Volume(string id){lock(this){int value;return levels.TryGetValue(id,out value)?value:100;}}
     public void SetVolume(string id,int value){
         lock(this){
@@ -272,6 +338,26 @@ sealed class Receiver : IDisposable {
     }
     void Reply(string text,IPEndPoint dest) {
         var bytes=Encoding.ASCII.GetBytes(text); udp.Send(bytes,bytes.Length,dest);
+    }
+    void RefreshName(Device d,string peerName){
+        // Accept a name only from a completed handshake or its live channel.
+        if(peerName!=null && d.Name!=peerName){
+            string prior=d.Name;
+            d.Name=peerName;
+            try{Save(ordered);}
+            catch(IOException){d.Name=prior;}
+            catch(UnauthorizedAccessException){d.Name=prior;}
+            catch(CryptographicException){d.Name=prior;}
+            if(d.Name!=peerName)Diagnostics.Add("Не удалось сохранить имя источника.");
+        }
+    }
+    void ConfirmConnection(Device d,Challenge challenge,string peerName,IPEndPoint src){
+        if(peerName==null){
+            Reply("OK|"+B64(Mac(d.Key,"OK|"+challenge.Text)),src);
+            return;
+        }
+        string label=B64(Encoding.UTF8.GetBytes(LocalName));
+        Reply("OKN|"+label+"|"+B64(Mac(d.Key,"OKN|"+challenge.Text+"|"+label)),src);
     }
     void Control(byte[] data,IPEndPoint src) {
         string[] f=Encoding.ASCII.GetString(data).Split('|');
@@ -300,10 +386,15 @@ sealed class Receiver : IDisposable {
         if(!challenges.TryGetValue(d.Id,out pending) || pending.Until<clock.ElapsedMilliseconds) return;
         var parts=pending.Text.Split('|');
         if(f[2]!=parts[1] || f[3]!=parts[4] || f[4]!=parts[2]) return;
+        string peerName=null;
+        if(parts[3].StartsWith(DeviceNames.Capability,StringComparison.Ordinal)){
+            peerName=DeviceNames.Decode(parts[3].Substring(DeviceNames.Capability.Length),true);
+            if(peerName==null || (d==invite && peerName!=d.Name))return;
+        }
         if(pending.Finished) {
             AudioSession current;
             if(f[4]=="play" && (!sessions.TryGetValue(d.Id,out current) || current.Transcript!=pending.Text))return;
-            Reply("OK|"+B64(Mac(d.Key,"OK|"+pending.Text)),src);return;
+            ConfirmConnection(d,pending,peerName,src);return;
         }
         if(d==invite && !CommitPairing())return;
         if(f[4]=="play") {
@@ -312,13 +403,20 @@ sealed class Receiver : IDisposable {
             if(!sessions.TryGetValue(d.Id,out existing) || existing.Transcript!=pending.Text) {
                 RemoveSession(d.Id);
                 Diagnostics.Add("Защищённый аудиосеанс установлен");
-                sessions[d.Id]=new AudioSession(d,pending.Text,clock.ElapsedMilliseconds,Volume(d.Id));
+                sessions[d.Id]=new AudioSession(d,pending.Text,clock.ElapsedMilliseconds,Volume(d.Id),src.Address,LocalName);
             }
             udp.Client.ReceiveTimeout=10;
         }
         // Retransmit a lost final response, but never recreate a finished session.
+        RefreshName(d,peerName);
         pending.Finished=true;
-        Reply("OK|"+B64(Mac(d.Key,"OK|"+pending.Text)),src);
+        ConfirmConnection(d,pending,peerName,src);
+    }
+    // Audio and probes identify the sender's live socket, which may differ
+    // from the handshake endpoint. This also works with music sharing off.
+    void SendName(AudioSession session,IPEndPoint src){
+        var update=session.NameUpdate(LocalName,clock.ElapsedMilliseconds);
+        if(update!=null)try{udp.Send(update,update.Length,src);}catch(SocketException){}
     }
     void Audio(byte[] data,IPEndPoint src) {
         if(data.Length!=992 || data[0]!=65 || data[1]!=68 || data[2]!=50 || data[3]!=80)return;
@@ -331,6 +429,7 @@ sealed class Receiver : IDisposable {
                 var ack=session.Acknowledge(data);
                 udp.Send(ack,ack.Length,src);
             }
+            SendName(session,src);
             return;
         }
     }
@@ -345,7 +444,7 @@ sealed class Receiver : IDisposable {
     public string PlaybackOverview(){
         lock(this){
             if(sessions.Count==0)return Status;
-            return string.Join("\n\n",sessions.Select(entry=>devices[entry.Key].Name+"\n"+entry.Value.PlaybackInfo(clock.ElapsedMilliseconds)).ToArray());
+            return string.Join("\n\n",sessions.Select(entry=>devices[entry.Key].Label+"\n"+entry.Value.PlaybackInfo(clock.ElapsedMilliseconds)).ToArray());
         }
     }
     public string DiagnosticSnapshot(){lock(this){return "Приёмник: "+Status+"\nАктивных сеансов: "+sessions.Count+"\n"+string.Join("\n",sessions.Values.Select((s,i)=>"Источник "+(i+1)+": "+s.Summary).ToArray());}}
@@ -374,9 +473,27 @@ sealed class Receiver : IDisposable {
                     if(!sending)Status=sessions.Count==0?"Ожидание телефона":"Трансляция · источников: "+sessions.Count;
                     if(data==null)continue;
                     if(data.Length==21 && data[0]==80) {
-                        foreach(var session in sessions.Values){var pong=session.Probe(data,clock.ElapsedMilliseconds);if(pong!=null){udp.Send(pong,pong.Length,src);break;}}
+                        foreach(var session in sessions.Values){
+                            var pong=session.Probe(data,clock.ElapsedMilliseconds);
+                            if(pong==null)continue;
+                            udp.Send(pong,pong.Length,src);
+                            SendName(session,src);
+                            break;
+                        }
                     }
                     else if(data.Length==992)Audio(data,src);
+                    else if(MediaChannel.Recognized(data,false,names:true)){
+                        foreach(var entry in sessions){
+                            var name=entry.Value.ReadName(data,src);
+                            if(name==null)continue;
+                            RefreshName(devices[entry.Key],name);
+                            break;
+                        }
+                    }
+                    else if(MediaChannel.Recognized(data,false)){
+                        foreach(var session in sessions.Values)
+                            if(session.Metadata(data,src,clock.ElapsedMilliseconds))break;
+                    }
                     else if(data.Length<=768) {
                         try {Control(data,src);}
                         catch(FormatException) { }

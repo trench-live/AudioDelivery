@@ -7,6 +7,14 @@ final class Events {
     private static java.util.ArrayDeque<String> recent;
     private static String preview;
 
+    static String version(Context c){
+        try {
+            return c.getPackageManager().getPackageInfo(c.getPackageName(),0).versionName;
+        }catch(android.content.pm.PackageManager.NameNotFoundException missing){
+            return "—";
+        }
+    }
+
     private static void remember(String line){
         int split=line.indexOf(" · ");
         if(split<19)return;

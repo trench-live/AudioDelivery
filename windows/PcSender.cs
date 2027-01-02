@@ -30,14 +30,17 @@ sealed class PcSender : IDisposable {
         }finally{Connected=false;local.SetSending(false);}
     }
     void Stream(){
-        Connected=false;Details="";Status="Подключение к "+target.Name+"…";
+        Connected=false;Details="";Status="Подключение к "+target+"…";
         string transcript;
         var oldAddress=target.Host;
-        using(var link=new PcLink(()=>stopping))transcript=link.Connect(target,"play");
+        var oldName=target.Name;
+        var initialName=local.LocalName;
+        using(var link=new PcLink(()=>stopping,initialName))transcript=link.Connect(target,"play");
         if(stopping)return;
-        if(target.Host!=oldAddress)saveAddress();
+        if(target.Host!=oldAddress || target.Name!=oldName)saveAddress();
         using(var socket=new UdpClient())
         using(var capture=new SystemCapture())
+        using(var player=new PcPlayer(target,transcript,local,initialName,saveAddress))
         using(var audio=new PcAudioLink(target.Key,transcript)){
             socket.Client.ReceiveTimeout=1;
             var endpoint=new IPEndPoint(IPAddress.Parse(target.Host),Receiver.Port);
@@ -47,7 +50,8 @@ sealed class PcSender : IDisposable {
             long lastResponse=0,lastAck=-10000,lastSound=-10000;
             long nextDue=0,nextProbe=0,nextReport=1000;
             int resets=0,peak=0;
-            string streaming="Передача → "+target.Name;
+            string streaming="Передача → "+target;
+            string label=target.ToString();
             Status="Ожидаем подтверждение приёмника…";
             try{
                 while(!stopping){
@@ -70,12 +74,18 @@ sealed class PcSender : IDisposable {
                     Send(socket,endpoint,audio.Seal(pcm,now));
                     byte[] parity=audio.RepairPacket();
                     if(parity!=null)Send(socket,endpoint,parity);
+                    byte[] update=player.TakePacket();
+                    if(update!=null)try{Send(socket,endpoint,update);}catch(SocketException){}
 
                     // Keep the 5 ms audio clock running even under a burst of feedback.
                     for(int i=0;i<32 && socket.Available>0;i++){
                         IPEndPoint source=new IPEndPoint(IPAddress.Any,0);
                         byte[] reply=socket.Receive(ref source);
                         if(!source.Equals(endpoint))continue;
+                        if(MediaChannel.Recognized(reply,true) || MediaChannel.Recognized(reply,true,names:true)){
+                            player.Receive(reply);
+                            continue;
+                        }
                         if(reply.Length==25){
                             foreach(byte[] repeat in audio.RequestedAudio(reply))Send(socket,endpoint,repeat);
                             continue;
@@ -94,6 +104,7 @@ sealed class PcSender : IDisposable {
                         else if(now>=1000)Status="Подключено · в источнике тишина";
                     }
                     if(now>=nextReport){
+                        if(label!=target.ToString()){label=target.ToString();streaming="Передача → "+label;}
                         Details="Пик сигнала Windows: "+peak+" из 32768\nВосстановление: "+audio.RepairMode+
                             "\nАудиопакеты: "+audio.Sent+" · резервные: "+audio.ParitySent+" · повторы: "+audio.Repeated;
                         if(nextReport%5000==0)Diagnostics.Add("Передатчик: "+Details.Replace("\n"," · ")+" · сбросы: "+resets);

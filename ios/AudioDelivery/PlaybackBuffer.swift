@@ -4,6 +4,26 @@ struct PlaybackStats: Equatable {
     var bufferMs = 0
     var skipped = 0
     var stalls = 0
+    var resyncs = 0
+}
+
+/// One per negotiated stream. Only read on a gap, never on a hardware callback.
+/// The network worker must not ask a sender for samples already mixed into output.
+final class PlaybackProgress {
+    private let lock = NSLock()
+    private var floor = 0
+
+    var firstUseful: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return floor
+    }
+
+    func advance(to sequence: Int) {
+        lock.lock()
+        floor = max(floor, sequence)
+        lock.unlock()
+    }
 }
 
 /// One independent timeline per sender. The mixer calls this on its worker queue,
@@ -13,7 +33,7 @@ final class PlaybackBuffer {
     static let packetBytes = frames * 4
     private static let silence = Data(count: packetBytes)
     private static let initialLead = 16
-    private static let maxSpan = 64
+    private static let maxSpan = 48
     private static let staleAfter: TimeInterval = 0.4
 
     private var packets: [Int: Data] = [:]
@@ -25,20 +45,25 @@ final class PlaybackBuffer {
     private var starved = false
     private var skipped = 0
     private var stalls = 0
+    private var resyncs = 0
     private var adjustAt: TimeInterval = 0
     private var startedWaiting: TimeInterval = 0
     private var previous: Data?
     private var gain: Float = 0
     private(set) var lastArrival: TimeInterval = 0
     var volume: Int = 100
+    let progress: PlaybackProgress
+    init(progress: PlaybackProgress = PlaybackProgress()) { self.progress = progress }
+
     var stats: PlaybackStats {
-        PlaybackStats(bufferMs: packets.count * 5, skipped: skipped, stalls: stalls)
+        PlaybackStats(bufferMs: packets.count * 5, skipped: skipped, stalls: stalls, resyncs: resyncs)
     }
 
     /// Keep the session's counters and sequence fence across changes of hardware.
     func discardPending() {
         packets.removeAll(keepingCapacity: true)
         next = highest + 1
+        progress.advance(to: next)
         priming = true
         played = false
         starved = false
@@ -62,7 +87,7 @@ final class PlaybackBuffer {
             // Count a run of empty render calls once, and only if a live
             // source resumed. A stopped stream is not a buffer underrun.
             stalls += 1
-            lead = min(40, lead + 4)
+            lead = min(28, lead + 4)
             starved = false
             adjustAt = 0
         }
@@ -75,8 +100,12 @@ final class PlaybackBuffer {
         if highest - first >= Self.maxSpan {
             // Jump forward instead of playing a backlog faster than real time.
             let resume = highest - lead + 1
-            if played { skipped += max(0, resume - next) }
+            if played {
+                skipped += max(0, resume - next)
+                resyncs += 1
+            }
             next = resume
+            progress.advance(to: next)
             packets = packets.filter { $0.key >= next }
             startedWaiting = now
             adjustAt = now + 15
@@ -92,6 +121,22 @@ final class PlaybackBuffer {
         return !priming || packets.count >= lead || now - startedWaiting >= Double(lead) * 0.005
     }
 
+    /// Only after an underrun. An old retransmission can precede a fresh run
+    /// by hundreds of ms. Don't replay the entire hole while the other track
+    /// plays live. Preserve small, repairable holes and normal startup.
+    private func restartSequence(earliest: Int) -> Int {
+        guard played, highest > earliest else { return earliest }
+        let lower = max(earliest, highest - lead - 3)
+        var first = highest
+        for n in stride(from: highest - 1, through: lower, by: -1) {
+            if first - n > 4 { break }
+            if packets[n] != nil { first = n }
+        }
+        // A single out-of-order packet ahead of a playable run is not a new run.
+        if highest - first < 3 && highest - earliest < lead + 4 { return earliest }
+        return first
+    }
+
     /// Add one packet into the current output slice. Never hold up other sources.
     func mix(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, at now: TimeInterval) {
         // A second source can keep the engine running through a hardware pause.
@@ -101,7 +146,12 @@ final class PlaybackBuffer {
             return
         }
         if priming {
-            guard ready(at: now), let first = packets.keys.min() else { return }
+            guard ready(at: now), let earliest = packets.keys.min() else { return }
+            let first = restartSequence(earliest: earliest)
+            if first > earliest {
+                packets = packets.filter { $0.key >= first }
+                resyncs += 1
+            }
             if played { skipped += max(0, first - next) }
             next = first
             priming = false
@@ -119,7 +169,10 @@ final class PlaybackBuffer {
         }
         let packet = packets.removeValue(forKey: next)
         next += 1
-        defer { previous = packet }
+        defer {
+            previous = packet
+            progress.advance(to: next)
+        }
         guard let packet else {
             skipped += 1
             adjustAt = now + 15

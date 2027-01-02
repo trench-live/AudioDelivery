@@ -92,8 +92,10 @@ struct ReceiverState: Equatable {
     var networkIssue = ""
     var bonjourFailed = false
     var streams: [String: StreamStats] = [:]
+    var media: [String: RemoteTrack] = [:]
     var playback: [String: PlaybackStats] = [:]
     var outputMs = 0
+    var maxOutputGapMs = 0
     var sampledAt: TimeInterval = 0
 }
 
@@ -134,9 +136,10 @@ final class ReceiverService {
                 self.publish()
             }
         }
-        server.onPCM = { [weak self] id, sequence, pcm in
+        server.onPCM = { [weak self] id, sequence, pcm, progress in
             guard let self, self.state.enabled else { return }
-            self.mixer.push(id: id, sequence: sequence, pcm: pcm, volume: self.levels[id] ?? 100)
+            self.mixer.push(id: id, sequence: sequence, pcm: pcm, volume: self.levels[id] ?? 100,
+                            progress: progress)
         }
         server.onEnd = { [weak self] id in self?.mixer.remove(id: id) }
         mixer.onRoute = { [weak self] route in
@@ -180,6 +183,13 @@ final class ReceiverService {
         }
     }
 
+    func namesChanged() {
+        queue.async {
+            self.server.namesChanged()
+            self.publish()
+        }
+    }
+
     func enable(_ enabled: Bool) {
         queue.async {
             // Always finish a toggle, even when a repeated attempt yields the same error.
@@ -206,6 +216,13 @@ final class ReceiverService {
         }
     }
 
+    func send(_ command: DeckCommand, to source: String, session: UUID) {
+        queue.async {
+            guard self.state.enabled else { return }
+            self.server.send(command, to: source, session: session, at: self.now)
+        }
+    }
+
     func observe(_ active: Bool) {
         queue.async {
             self.observing = active
@@ -218,7 +235,7 @@ final class ReceiverService {
               force || now - state.sampledAt >= 1 else { return }
         sampling = true
         let generation = sampleGeneration
-        mixer.snapshot { [weak self] tracks, outputMs in
+        mixer.snapshot { [weak self] tracks, outputMs, maxGap in
             self?.queue.async { [weak self] in
                 guard let self, self.sampleGeneration == generation else { return }
                 self.sampling = false
@@ -226,6 +243,7 @@ final class ReceiverService {
                 self.state.streams = self.server.streamStats
                 self.state.playback = tracks
                 self.state.outputMs = outputMs
+                self.state.maxOutputGapMs = maxGap
                 self.state.sampledAt = self.now
                 self.publish()
             }
@@ -256,6 +274,17 @@ final class ReceiverService {
                 self.levels[id] = value
                 self.mixer.setVolume(id: id, percent: value)
             } catch { self.state.issue = error.localizedDescription }
+            self.publish()
+        }
+    }
+
+    func move(_ change: SourceMove) {
+        queue.async {
+            self.state.issue = ""
+            do { try self.server.move(change) }
+            catch { self.state.issue = error.localizedDescription }
+            // Reconcile the immediate UI move even on a failed or stale drop.
+            self.previous = nil
             self.publish()
         }
     }
@@ -302,6 +331,7 @@ final class ReceiverService {
         state.streams.removeAll()
         state.playback.removeAll()
         state.outputMs = 0
+        state.maxOutputGapMs = 0
         state.sampledAt = 0
     }
 
@@ -363,6 +393,7 @@ final class ReceiverService {
         state.addresses = sockets.map { $0.lan.address }
         state.sources = server.sources
         state.playing = server.playing(at: now)
+        state.media = server.media(at: now)
         guard previous != state else { return }
         previous = state
         let snapshot = state

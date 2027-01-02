@@ -38,6 +38,59 @@ private func parity(base: Int, stride: Int, key: SymmetricKey) -> Data {
     return signed(packet, key)
 }
 
+private func testRemoteDeck() {
+    let root = SymmetricKey(data: Data((0..<32).map { UInt8($0) }))
+    let deck = RemoteDeck(key: root, transcript: "media-test")
+    let sender = MediaChannel(key: root, transcript: "media-test")
+    // Independent Python cryptography fixtures used by the desktop and Android tests.
+    let packet = Data(base64Encoded: "QURNNQAAAAEAAQIDBAUGBwgJCgsMDQ4PvwRmprEjwUZducgsJtzQkaPSQjod/TeZ2tnQjaHtUqcYueJ43A5VL6QtHqDGheDLw5F+Z8+DLJZhhiDHM+wqTsIXJWSf5rhi+vbzZM3Yd74=")!
+    let request = Data(base64Encoded: "QURDNQAAAAEAAQIDBAUGBwgJCgsMDQ4PBGreEmvKBDI2XhmstCPX6/lk5iJ85RpHflxjli/ewLI=")!
+    var changed = packet
+    changed[30] ^= 1
+    precondition(!deck.accept(changed, at: 1) && !deck.accept(request, at: 1))
+    precondition(deck.accept(packet, at: 1) && !deck.accept(packet, at: 2))
+    let current = deck.current(at: 2)!
+    precondition(current.position(at: 2) == 13000 && current.info.artist == "Artist")
+    precondition(current.info.title == "Тест | 🎧" && current.info.app == "Player")
+    precondition(TrackInfo.parse(current.info.encoded) == current.info)
+    precondition(TrackInfo.parse("1|99|0|0|||") == nil && TrackInfo.parse("1|1|0|0|*||") == nil)
+    let seek = DeckCommand(track: 7, action: .seek, value: 34000)
+    let reference = MediaChannel(key: root, transcript: "media-test")
+    precondition(reference.open(request, as: .command) == seek.encoded)
+    precondition(DeckCommand.parse("7|N|1") == nil && DeckCommand.parse("7|S|-1") == nil)
+    deck.enqueue(seek, session: UUID(), at: 2)
+    for bad in ["7|S|180001", "8|N|0", "7|P|0"] {
+        deck.enqueue(DeckCommand.parse(bad)!, session: current.session, at: 2)
+    }
+    deck.flush(at: 2) { _ in fatalError("Unknown, stale or forbidden command") }
+    let thumb = SeekPreview(target: 34000, at: 2)
+    precondition(thumb.position(for: current, at: 3.5) == 35500)
+    precondition(thumb.position(for: current, at: 5) == nil)
+    let ack = RemoteTrack(session: current.session, info: TrackInfo.parse("7|33|34300|180000|||")!, received: 2.3)
+    precondition(thumb.position(for: ack, at: 2.4) == nil)
+    deck.enqueue(DeckCommand(track: 7, action: .seek, value: 500), session: current.session, at: 2)
+    deck.enqueue(seek, session: current.session, at: 2)
+    var commands: [Data] = []
+    deck.flush(at: 2.4) { commands.append($0) }
+    precondition(commands.count == 1 && sender.open(commands[0], as: .command) == seek.encoded)
+    deck.flush(at: 2.41) { _ in fatalError("Too early to retry") }
+    deck.flush(at: 2.46) { commands.append($0) }
+    precondition(commands.count == 2 && commands[0] == commands[1])
+    precondition(sender.open(commands[1], as: .command) == nil)
+    deck.flush(at: 2.52) { _ in fatalError("Excess seek retries") }
+    precondition(deck.current(at: 7) == nil)
+    _ = sender.seal(current.info.encoded, as: .info)
+    let update = sender.seal(current.info.encoded, as: .info)!
+    precondition(deck.accept(update, at: 8))
+    deck.enqueue(seek, session: current.session, at: 8)
+    deck.flush(at: 8.01) { commands.append($0) }
+    deck.enqueue(seek, session: current.session, at: 8.02)
+    precondition(deck.accept(sender.seal(TrackInfo.clear, as: .info)!, at: 8.1))
+    deck.flush(at: 8.2) { _ in fatalError("Sent command after revocation") }
+    precondition(deck.current(at: 8.2) == nil)
+    print("PASS: media interoperability, permissions, stale targets, seek, expiry, revocation")
+}
+
 private func testStream() {
     let root = SymmetricKey(data: Data((0..<32).map { UInt8($0) }))
     let key = SymmetricKey(data: mac(root, "mac|test"))
@@ -45,9 +98,9 @@ private func testStream() {
     var frames: [Int: Data] = [:]
     var replies: [Data] = []
     @discardableResult
-    func send(_ packet: Data) -> Bool {
+    func send(_ packet: Data, at time: TimeInterval = 1) -> Bool {
         replies.removeAll()
-        return stream.accept(packet, now: 1, reply: { replies.append($0) }, deliver: { n, pcm in
+        return stream.accept(packet, now: time, reply: { replies.append($0) }, deliver: { n, pcm in
             precondition(frames[n] == nil && pcm.count == 960)
             frames[n] = pcm
         })
@@ -77,14 +130,21 @@ private func testStream() {
     // Interleaved parity arrives first. Its third original later fills the gap.
     send(parity(base: 12, stride: 4, key: key))
     send(audio(12, key))
-    precondition(replies.contains(signed(Data([78, 0, 0, 0, 3, 0, 0, 1, 255]), key)))
-    send(audio(20, key))
+    precondition(replies.isEmpty)
+    send(audio(20, key), at: 1.01)
+    precondition(replies == [signed(Data([78, 0, 0, 0, 3, 0, 0, 0, 15]), key)])
+    precondition(stream.stats.requested == 4)
     precondition(frames[16] != nil)
     precondition(stream.stats.recovered == 2 && stream.stats.received == frames.count)
     precondition(stream.stats.lastSignal != nil)
-    send(audio(150, key))
-    precondition(!send(audio(19, key)))
-    precondition(send(audio(149, key)))
+    stream.progress.advance(to: 21)
+    send(audio(21, key), at: 1.06)
+    precondition(replies.isEmpty && stream.stats.requested == 4)
+    send(audio(150, key), at: 1.36)
+    precondition(replies.isEmpty && stream.stats.maxGapMs == 300)
+    precondition(stream.stats.senderGapMs == 645 && stream.stats.gapPackets == 128)
+    precondition(!send(audio(19, key), at: 1.36))
+    precondition(send(audio(149, key), at: 1.36))
     print("PASS: authenticated audio, probes, ACK, replay window, CTR vector, ADF1/ADF2 and NACK")
 }
 
@@ -165,6 +225,138 @@ private struct TestSender {
     }
 }
 
+private func testLiveNames() throws {
+    let key = SymmetricKey(data: Data((0..<32).map { UInt8($0) }))
+    let source = LiveNames(key: key, transcript: "media-test", sender: true, advertised: "")
+    let receiver = LiveNames(key: key, transcript: "media-test", sender: false, advertised: "")
+    // Same independent fixtures as Android and Windows.
+    let up = Data(base64Encoded: "QUROMQAAAAEAAQIDBAUGBwgJCgsMDQ4PKpueC7Jy0H/q+5Qbf4ksmX7UapxpfdMvHgOeAhd9zgjjROr6kEgRijDSQWr7M+jK")!
+    let down = Data(base64Encoded: "QUROMgAAAAEAAQIDBAUGBwgJCgsMDQ4PKpueC7Jy0H/q+5Qbf4ksmX7UapxpfdMvHgOeAhd9zgh3nfDpZO1gVGFMPh4QBSec")!
+    precondition(source.read(up) == nil && receiver.read(down) == nil)
+    precondition(source.read(down) == "Phone | 🎧" && receiver.read(up) == "Phone | 🎧")
+    precondition(source.read(down) == nil && receiver.read(up) == nil)
+
+    let storage = MemoryStorage()
+    let rx = ReceiverProtocol(storage: storage)
+    try rx.load()
+    func connect() throws -> (String, AudioLink) {
+        let sender = TestSender(host: "192.0.2.11")
+        let link = try sender.pair(rx)
+        let nonce = randomKey(.bits128).base64EncodedString()
+        let prefix = [link, nonce, "play", "N1:" + sender.label].joined(separator: "|")
+        let challenge = sender.request(rx, sender.authenticated("H|" + prefix))!
+        let salt = challenge.components(separatedBy: "|")[5]
+        let finish = sender.authenticated(["F", link, nonce, salt, "play"].joined(separator: "|"))
+        precondition(sender.request(rx, finish)?.hasPrefix("OKN|") == true)
+        let pair = ReceiverPair(name: "Speaker", host: sender.host, link: link, secret: sender.secret)
+        return (link, AudioLink(pair: pair, transcript: prefix + "|" + salt, advertised: sender.label))
+    }
+    let (a, first) = try connect()
+    let (b, second) = try connect()
+    try rx.setVolume(id: a, percent: 42)
+    DeviceNames.setAlias("Personal", for: a)
+    rx.namesChanged()
+    func send(_ packet: Data, at time: TimeInterval) -> Data? {
+        var update: Data?
+        rx.handle(packet, host: "192.0.2.11", now: time) {
+            if $0.starts(with: "ADN2".utf8) { update = $0 }
+        }
+        return update
+    }
+    precondition(send(first.ping(at: 1), at: 1) == nil)
+    first.names.update(Data("Old".utf8).base64EncodedString())
+    let old = first.names.packet(at: 1)!
+    first.names.update(Data("Телефон | 🎧".utf8).base64EncodedString())
+    let latest = first.names.packet(at: 1.1)!
+    var changed = latest
+    changed[30] ^= 1
+    _ = send(changed, at: 1.1)
+    precondition(rx.sources.last?.originalName == "Phone")
+    precondition(first.names.packet(at: 1.2) == nil)
+    let retry = first.names.packet(at: 1.5)!
+    precondition(retry == latest)
+    var changes = 0
+    rx.onPairingChange = { changes += 1 }
+    for update in [retry, old, latest] { _ = send(update, at: 1.5) }
+    precondition(changes == 1 && rx.sources.map(\.id) == [b, a])
+    precondition(rx.sources.last?.name == "Personal" && rx.sources.first?.originalName == "Phone")
+    precondition(rx.sources.last?.originalName == "Телефон | 🎧" && rx.sources.last?.volume == 42)
+    precondition(first.names.packet(at: 2.2) == latest && first.names.packet(at: 4.3) == latest)
+    precondition(first.names.packet(at: 8) == nil)
+    DeviceNames.setOwn("Машина")
+    rx.namesChanged()
+    let x = send(first.ping(at: 2), at: 2)!
+    let y = send(second.ping(at: 2), at: 2)!
+    precondition(first.names.read(y) == nil && second.names.read(x) == nil)
+    precondition(first.names.read(x) == "Машина" && second.names.read(y) == "Машина")
+    DeviceNames.setOwn("")
+    rx.namesChanged()
+    let reset = send(first.ping(at: 2.1), at: 2.1)!
+    precondition(first.names.read(reset) == DeviceNames.defaultName)
+    let pcm = Data(count: 960)
+    _ = send(try first.seal(pcm, at: 3), at: 3)
+    _ = send(try second.seal(pcm, at: 3), at: 3)
+    precondition(rx.playing(at: 3) == Set([a, b]))
+    DeviceNames.setAlias("", for: a)
+    let restored = ReceiverProtocol(storage: storage)
+    try restored.load()
+    precondition(restored.sources.last?.name == "Телефон | 🎧")
+    print("PASS: live names in both directions, multiple sources, retries, ordering, aliases and audio")
+}
+
+private func testNames() throws {
+    let store = MemoryStorage()
+    let rx = ReceiverProtocol(storage: store)
+    try rx.load()
+    let own = "Машина 🚗"
+    let alias = "Саша"
+    let actual = "Новый телефон"
+    let sender = TestSender(host: "192.0.2.12")
+    let link = try sender.pair(rx)
+    try rx.setVolume(id: link, percent: 31)
+    DeviceNames.setOwn(own)
+    DeviceNames.setAlias(alias, for: link)
+    precondition(DeviceNames.valid(String(repeating: "я", count: 32)))
+    precondition(!DeviceNames.valid(String(repeating: "я", count: 33)))
+    precondition(!DeviceNames.valid("a\u{202e}b") && !DeviceNames.valid(" \n"))
+    precondition(!DeviceNames.valid(String(repeating: "🚗", count: 31)))
+    precondition(DeviceNames.decode("AA==") == nil)
+    let nonce = randomKey(.bits128).base64EncodedString()
+    let ownLabel = Data(own.utf8).base64EncodedString()
+    let discovered = sender.request(rx, "NEAR|" + nonce)
+    precondition(discovered == "PC|" + nonce + "|" + rx.receiverID! + "|" + ownLabel)
+    let announced = "N1:" + Data(actual.utf8).base64EncodedString()
+    let prefix = [link, nonce, "play", announced].joined(separator: "|")
+    let challenge = sender.request(rx, sender.authenticated("H|" + prefix))!
+    let salt = challenge.components(separatedBy: "|")[5]
+    let transcript = prefix + "|" + salt
+    precondition(rx.sources.first?.originalName == "Phone")
+    let finish = sender.authenticated(["F", link, nonce, salt, "play"].joined(separator: "|"))
+    let response = sender.request(rx, finish)!
+    let tag = mac(sender.key, "OKN|" + transcript + "|" + ownLabel).base64EncodedString()
+    precondition(response == "OKN|" + ownLabel + "|" + tag)
+    precondition(sender.request(rx, finish) == response)
+    func verified(_ text: String) -> String? {
+        NameHandshake.approvedName(text.components(separatedBy: "|"), key: sender.key,
+                                   transcript: transcript, previous: "Saved")
+    }
+    precondition(verified(response) == own && verified("OKN|U2F2ZWQ=|" + tag) == nil)
+    precondition(verified("OK|" + mac(sender.key, "OK|" + transcript).base64EncodedString()) == "Saved")
+    precondition(rx.sources.first?.name == alias && rx.sources.first?.originalName == actual)
+    precondition(rx.sources.first?.connected == true && rx.sources.first?.volume == 31)
+    let restored = ReceiverProtocol(storage: store)
+    try restored.load()
+    precondition(restored.sources.first?.name == alias)
+    DeviceNames.setAlias("", for: link)
+    precondition(restored.sources.first?.name == actual)
+    DeviceNames.setAlias(alias, for: link)
+    try restored.forget(id: link)
+    precondition(DeviceNames.alias(link) == nil)
+    DeviceNames.setOwn("")
+    precondition(DeviceNames.own == DeviceNames.defaultName)
+    print("PASS: authenticated name refresh, private override, volume, reset, legacy reply and forgetting")
+}
+
 private func testRenewal() throws {
     let storage = MemoryStorage()
     let receiver = ReceiverProtocol(storage: storage)
@@ -175,9 +367,25 @@ private func testRenewal() throws {
     let a = try first.pair(receiver, candidates: [])
     try receiver.setVolume(id: a, percent: 42)
     let b = try second.pair(receiver, candidates: [a])
+    precondition(receiver.sources.map(\.id) == [b, a])
     _ = second.connect(receiver, link: b, mode: "play")
+    try receiver.move(SourceMove(ids: [b], before: nil))
     let original = receiver.sources
-    precondition(original.count == 2 && original[1].connected)
+    precondition(original.map(\.id) == [a, b] && original[1].connected)
+    let restoredOrder = ReceiverProtocol(storage: storage)
+    try restoredOrder.load()
+    precondition(restoredOrder.sources.map(\.id) == [a, b])
+    storage.rejectWrite = true
+    // Cancelled, stale and unchanged moves must not even attempt a write.
+    try receiver.move(SourceMove(ids: [a], before: b))
+    try receiver.move(SourceMove(ids: [b], before: newLinkID()))
+    try receiver.move(SourceMove(ids: [newLinkID()], before: a))
+    try receiver.move(SourceMove(ids: [b], before: b))
+    do {
+        try receiver.move(SourceMove(ids: [b], before: a))
+        fatalError("Move unexpectedly persisted")
+    } catch { precondition(receiver.sources == original) }
+    storage.rejectWrite = false
     // Cancelled sender and late packets must not create a ghost or evict the previous pair.
     let abandoned = try replacement.pair(receiver, replacing: a, complete: false, candidates: [a])
     let nonce = randomKey(.bits128).base64EncodedString()
@@ -198,10 +406,12 @@ private func testRenewal() throws {
     _ = replacement.connect(receiver, link: race, mode: "pair", shouldCommit: false)
     precondition(errors == 2 && receiver.sources.first?.connected == true)
     receiver.tick(now: 12)
+    DeviceNames.setAlias("Personal", for: a)
     let renewed = try replacement.pair(receiver, replacing: a, candidates: [a,b])
     let restored = ReceiverProtocol(storage: storage)
     try restored.load()
     precondition(restored.sources.map(\.id) == [renewed,b])
+    precondition(restored.sources.first?.name == "Personal" && DeviceNames.alias(a) == nil)
     precondition(restored.sources.map(\.volume) == [42,100] && storage.levels[a] == nil)
     let old = first.authenticated("H|\(a)|\(nonce)|play|\(first.label)")
     precondition(first.request(restored, old) == nil)
@@ -225,6 +435,11 @@ private func testUpgrade() throws {
     try book.select(link)
     let updated = try SenderLibrary.decode(JSONEncoder().encode(book))
     precondition(updated.pairs.count == 2 && updated.active?.host == "192.0.2.2")
+    precondition(updated.summaries[0].name != updated.summaries[1].name)
+    DeviceNames.setAlias("Колонка", for: link)
+    precondition(updated.summaries[0].name == "Колонка" && updated.active?.name == "Saved")
+    precondition(updated.summaries[1].name == "Saved")
+    DeviceNames.setAlias("", for: link)
     var repaired = updated
     let replacement = ReceiverPair(name: second.name, host: second.host,
         link: String(repeating: "f", count: 32), secret: randomKey(.bits256), receiverID: second.receiverID)
@@ -276,6 +491,9 @@ private func testSender() throws {
 @main
 struct IOSReceiverTest {
     static func main() throws {
+        defer { UserDefaults.standard.removePersistentDomain(forName: DeviceNames.testSuite) }
+        try testNames()
+        try testLiveNames()
         try testUpgrade()
         try testRenewal()
         try testSender()
@@ -284,6 +502,7 @@ struct IOSReceiverTest {
         precondition(hotspot.accepts(0xac140a02) && hotspot.accepts(0xac140a0e))
         precondition(!hotspot.accepts(hotspot.ip) && !hotspot.accepts(0xac140a00))
         precondition(!hotspot.accepts(0xac140a0f) && !hotspot.accepts(0xac140a12))
+        testRemoteDeck()
         testStream()
         let store = MemoryStorage()
         let original = ReceiverProtocol(storage: store)
@@ -297,13 +516,18 @@ struct IOSReceiverTest {
         try original.setVolume(id: first, percent: 35)
         let receiver = ReceiverProtocol(storage: store)
         try receiver.load()
-        precondition(receiver.sources.map(\.volume) == [35, 100])
+        precondition(receiver.sources.map(\.id) == [second, first])
+        precondition(receiver.sources.map(\.volume) == [100, 35])
         var ended: [String] = []
         var played: [String] = []
         receiver.onEnd = { ended.append($0) }
-        receiver.onPCM = { id, _, _ in played.append(id) }
+        receiver.onPCM = { id, _, _, _ in played.append(id) }
         let keyA = a.connect(receiver, link: first, mode: "play")
         let keyB = b.connect(receiver, link: second, mode: "play")
+        precondition(receiver.sources.map(\.id) == [second, first])
+        try receiver.move(SourceMove(ids: [first], before: second))
+        precondition(receiver.sources.map(\.id) == [first, second])
+        precondition(receiver.sources.map(\.volume) == [35, 100])
         precondition(ended.isEmpty && receiver.sources.allSatisfy { $0.connected })
         receiver.handle(audio(0, keyA), host: b.host, now: 2) { _ in fatalError("Wrong host accepted") }
         receiver.handle(audio(0, keyA), host: a.host, now: 2) { _ in }
@@ -319,6 +543,6 @@ struct IOSReceiverTest {
         let reloaded = ReceiverProtocol(storage: store)
         try reloaded.load()
         precondition(reloaded.sources.map(\.id) == [second])
-        print("PASS: approved and rejected pairing, two senders, saved levels, expiry, revocation")
+        print("PASS: pairing, newest first, persistent reordering, two senders, levels, expiry, revocation")
     }
 }
